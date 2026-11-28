@@ -1,14 +1,14 @@
 #!/bin/bash
 # ==============================================================================
-# KERIGMA OS - ATUALIZAÇÃO ONLINE v1.3.0 (SEQUOIA EDITION)
-# Dock Flutuante Nativo + Launchpad + Window Tiling + Mission Control + Apps
+# KERIGMA OS - ATUALIZAÇÃO ONLINE v1.3.1 (SEQUOIA EDITION)
+# Correção GPG Spotify + Dock Flutuante Sequoia + Tiling + Mission Control + Apps
 # Localização no GitHub: update.sh
 # ==============================================================================
 set -euo pipefail
 
 GITHUB_REPO="rafaelgrulke-sketch/KerigmaOS"
 GITHUB_BRANCH="main"
-KERIGMA_VERSION="1.3.0"
+KERIGMA_VERSION="1.3.1"
 
 echo "============================================================"
 echo "   KERIGMA OS - ATUALIZAÇÃO ONLINE v${KERIGMA_VERSION} (SEQUOIA)"
@@ -28,17 +28,37 @@ if [ -z "$TARGET_USER" ] || [ ! -d "$TARGET_HOME" ]; then
     exit 1
 fi
 
+# Detecta o ambiente gráfico real do plasmashell (resolve XAUTHORITY do SDDM no Debian)
+PLASMA_PID="$(pgrep -u "$TARGET_USER" -x plasmashell | head -n 1 || true)"
+USER_DISPLAY=":0"
+USER_DBUS="unix:path=/run/user/$TARGET_UID/bus"
+USER_XAUTH="$TARGET_HOME/.Xauthority"
+
+if [ -n "$PLASMA_PID" ] && [ -r "/proc/$PLASMA_PID/environ" ]; then
+    P_DISPLAY="$(tr '\0' '\n' < "/proc/$PLASMA_PID/environ" | grep '^DISPLAY=' | cut -d= -f2- || true)"
+    P_DBUS="$(tr '\0' '\n' < "/proc/$PLASMA_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | cut -d= -f2- || true)"
+    P_XAUTH="$(tr '\0' '\n' < "/proc/$PLASMA_PID/environ" | grep '^XAUTHORITY=' | cut -d= -f2- || true)"
+    [ -n "$P_DISPLAY" ] && USER_DISPLAY="$P_DISPLAY"
+    [ -n "$P_DBUS" ] && USER_DBUS="$P_DBUS"
+    [ -n "$P_XAUTH" ] && USER_XAUTH="$P_XAUTH"
+fi
+
 run_as_user() {
     sudo -u "$TARGET_USER" \
-        env DISPLAY=":0" \
+        env DISPLAY="$USER_DISPLAY" \
+        XAUTHORITY="$USER_XAUTH" \
         XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+        DBUS_SESSION_BUS_ADDRESS="$USER_DBUS" \
         "$@"
 }
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo ">>> [1/8] Limpando Plank antigo e instalando pacotes visuais..."
+echo ">>> [1/8] Limpando repositórios quebrados, Plank antigo e instalando base..."
+# Remove o repositório antigo do Spotify antes do apt-get update (corrige NO_PUBKEY)
+rm -f /etc/apt/sources.list.d/spotify.list /usr/share/keyrings/spotify.gpg
+
+# Remove o Plank antigo (vamos usar o Dock Flutuante Nativo do Plasma)
 pkill -u "$TARGET_USER" -x plank 2>/dev/null || true
 rm -f /etc/xdg/autostart/plank.desktop "$TARGET_HOME/.config/autostart/plank.desktop"
 
@@ -50,6 +70,7 @@ apt-get install -y -qq \
     papirus-icon-theme \
     fonts-roboto \
     fonts-noto-color-emoji \
+    fontconfig \
     qdbus-qt5 \
     libkf5config-bin \
     kdialog \
@@ -57,29 +78,39 @@ apt-get install -y -qq \
     kiwix-tools \
     neofetch
 
+apt-get install -y -qq fonts-inter 2>/dev/null || true
 apt-get install -y -qq kiwix 2>/dev/null || true
+apt-get install -y -qq plasma-widgets-addons 2>/dev/null || true
 
-echo ">>> [2/8] Garantindo Brave Browser e Spotify..."
+echo ">>> [2/8] Instalando Brave Browser e Spotify (com proteção de chave GPG)..."
 if ! command -v brave-browser >/dev/null 2>&1; then
-    curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg \
-        https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
-    echo "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main" \
-        > /etc/apt/sources.list.d/brave-browser-release.list
-    apt-get update -qq
-    apt-get install -y -qq brave-browser || true
+    if curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg \
+        https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg; then
+        echo "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main" \
+            > /etc/apt/sources.list.d/brave-browser-release.list
+        if ! (apt-get update -qq && apt-get install -y -qq brave-browser); then
+            echo ">>> Aviso: Falha ao instalar Brave via APT; limpando repositório."
+            rm -f /etc/apt/sources.list.d/brave-browser-release.list
+        fi
+    fi
 fi
 
 if ! command -v spotify >/dev/null 2>&1 && [ ! -f /var/lib/flatpak/exports/share/applications/com.spotify.Client.desktop ]; then
     SPOTIFY_OK=0
-    if curl -fsSL https://download.spotify.com/debian/pubkey_C85668DF69375001.gpg \
+    if curl -fsSL https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.gpg \
         | gpg --dearmor --yes -o /usr/share/keyrings/spotify.gpg 2>/dev/null; then
-        echo "deb [signed-by=/usr/share/keyrings/spotify.gpg] http://repository.spotify.com stable non-free" \
+        echo "deb [signed-by=/usr/share/keyrings/spotify.gpg] https://repository.spotify.com stable non-free" \
             > /etc/apt/sources.list.d/spotify.list
         if apt-get update -qq && apt-get install -y -qq spotify-client; then
             SPOTIFY_OK=1
+        else
+            rm -f /etc/apt/sources.list.d/spotify.list /usr/share/keyrings/spotify.gpg
         fi
     fi
+
     if [ "$SPOTIFY_OK" -eq 0 ]; then
+        echo ">>> Instalando Spotify via Flatpak (fallback seguro)..."
+        apt-get update -qq || true
         apt-get install -y -qq flatpak || true
         flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo || true
         flatpak install -y --noninteractive flathub com.spotify.Client || true
@@ -105,7 +136,7 @@ fi
 if ! pgrep -x ollama >/dev/null 2>&1; then
     sudo systemctl start ollama 2>/dev/null || (nohup ollama serve >/dev/null 2>&1 & sleep 2)
 fi
-MODEL=$(ollama list 2>/dev/null | awk 'NR>1 && $1 ~ /^gemma/ {print $1; exit}')
+MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && $1 ~ /^gemma/ {print $1; exit}')"
 if [ -z "$MODEL" ]; then
     echo ">>> Primeira execução: baixando modelo leve Gemma offline..."
     if ollama pull gemma3n:e2b; then
@@ -143,7 +174,7 @@ cat > /usr/local/bin/kerigma-wikipedia << 'EOF'
 if command -v kiwix-desktop >/dev/null 2>&1; then
     exec kiwix-desktop
 fi
-ZIM_FILE=$(find /opt/kerigma/wikipedia "$HOME/Wikipedia" -maxdepth 2 -name "*.zim" 2>/dev/null | head -n 1)
+ZIM_FILE="$(find /opt/kerigma/wikipedia "$HOME/Wikipedia" -maxdepth 2 -name "*.zim" 2>/dev/null | head -n 1 || true)"
 if [ -n "$ZIM_FILE" ]; then
     pkill -x kiwix-serve 2>/dev/null || true
     nohup kiwix-serve --port=8090 "$ZIM_FILE" >/dev/null 2>&1 &
@@ -222,157 +253,195 @@ Categories=System;Settings;
 EOF
 chmod 644 /usr/share/applications/kerigma-updater.desktop
 
-echo ">>> [5/8] Gerando papel de parede Kerigma Sequoia (1920x1080)..."
+echo ">>> [5/8] Gerando logo da barra superior e papel de parede Kerigma Sequoia..."
+mkdir -p /usr/share/icons
+cat > /usr/share/icons/kerigma-logo.svg << 'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <circle cx="32" cy="32" r="27" fill="none" stroke="#ffffff" stroke-width="4.5"/>
+  <path d="M23 18v28M23 33l17-15M29 28l13 18" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
+EOF
+chmod 644 /usr/share/icons/kerigma-logo.svg
+
 WALL_DIR="/usr/share/wallpapers/KerigmaOS"
 mkdir -p "$WALL_DIR"
 cat > "$WALL_DIR/kerigma-sequoia.svg" << 'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
   <defs>
     <linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#07131d"/>
-      <stop offset="45%" stop-color="#0e2a38"/>
-      <stop offset="80%" stop-color="#1b3b4b"/>
-      <stop offset="100%" stop-color="#0b1622"/>
+      <stop offset="0%" stop-color="#05131a"/>
+      <stop offset="38%" stop-color="#0a2934"/>
+      <stop offset="68%" stop-color="#14454c"/>
+      <stop offset="100%" stop-color="#061218"/>
     </linearGradient>
-    <radialGradient id="sunGlow" cx="50%" cy="38%" r="48%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>
-      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#07131d" stop-opacity="0"/>
+    <radialGradient id="sunrise" cx="50%" cy="62%" r="46%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.34"/>
+      <stop offset="38%" stop-color="#14b8a6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#05131a" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="ridge1" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#134e4a" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.90"/>
-    </linearGradient>
-    <linearGradient id="ridge2" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0f2937" stop-opacity="0.88"/>
-      <stop offset="50%" stop-color="#1e1b4b" stop-opacity="0.85"/>
-      <stop offset="100%" stop-color="#091521" stop-opacity="0.95"/>
+    <linearGradient id="mist" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#041016" stop-opacity="0.96"/>
     </linearGradient>
   </defs>
   <rect width="1920" height="1080" fill="url(#sky)"/>
-  <rect width="1920" height="1080" fill="url(#sunGlow)"/>
-  <path d="M0,690 C280,580 560,720 920,620 C1280,520 1600,660 1920,570 L1920,1080 L0,1080 Z" fill="url(#ridge1)"/>
-  <path d="M0,790 C360,700 680,860 1120,750 C1480,660 1720,770 1920,710 L1920,1080 L0,1080 Z" fill="url(#ridge2)"/>
-  <path d="M0,910 C480,850 940,980 1440,890 C1680,845 1820,880 1920,860 L1920,1080 L0,1080 Z" fill="#060c14" fill-opacity="0.92"/>
-  <text x="960" y="455" text-anchor="middle" fill="#f8fafc" fill-opacity="0.92" font-family="Roboto, sans-serif" font-size="68" font-weight="300" letter-spacing="16">KERIGMA OS</text>
-  <text x="960" y="498" text-anchor="middle" fill="#94a3b8" fill-opacity="0.70" font-family="Roboto, sans-serif" font-size="16" letter-spacing="9">SEQUOIA EDITION</text>
+  <rect width="1920" height="1080" fill="url(#sunrise)"/>
+  <!-- Camadas de montanhas e floresta Sequoia -->
+  <path d="M0,690 Q240,600 520,665 T1080,620 T1640,660 L1920,610 L1920,1080 L0,1080 Z" fill="#0c3138" fill-opacity="0.72"/>
+  <path d="M0,760 L120,690 L210,745 L330,660 L440,735 L580,670 L710,745 L880,685 L1030,750 L1190,670 L1340,740 L1490,665 L1650,735 L1810,675 L1920,720 L1920,1080 L0,1080 Z" fill="#08232b" fill-opacity="0.88"/>
+  <rect x="0" y="700" width="1920" height="380" fill="url(#mist)"/>
+  <path d="M0,860 L90,770 L160,840 L260,740 L350,830 L470,760 L580,845 L720,785 L840,855 L1020,795 L1160,850 L1310,765 L1440,840 L1580,745 L1710,835 L1840,765 L1920,820 L1920,1080 L0,1080 Z" fill="#041017" fill-opacity="0.96"/>
+  <!-- Tipografia limpa Kerigma OS -->
+  <text x="960" y="420" text-anchor="middle" fill="#f8fafc" fill-opacity="0.94" font-family="Inter, Roboto, sans-serif" font-size="72" font-weight="300" letter-spacing="18">KERIGMA OS</text>
+  <text x="960" y="464" text-anchor="middle" fill="#99f6e4" fill-opacity="0.72" font-family="Inter, Roboto, sans-serif" font-size="16" font-weight="500" letter-spacing="10">SEQUOIA EDITION</text>
 </svg>
 EOF
 rsvg-convert -w 1920 -h 1080 "$WALL_DIR/kerigma-sequoia.svg" -o "$WALL_DIR/kerigma-sequoia.png"
 chmod 644 "$WALL_DIR/kerigma-sequoia.png" "$WALL_DIR/kerigma-sequoia.svg"
 
-echo ">>> [6/8] Aplicando Tema Escuro, Botões macOS, Window Tiling e Efeitos KWin..."
+echo ">>> [6/8] Aplicando Tema Escuro, Fonte, Botões macOS, Window Tiling e Mission Control..."
+UI_FONT="Roboto"
+if fc-list | grep -qi "Inter"; then
+    UI_FONT="Inter"
+fi
+
 if command -v lookandfeeltool >/dev/null 2>&1; then
     run_as_user lookandfeeltool -a org.kde.breezedark.desktop || true
 fi
 
 run_as_user kwriteconfig5 --file kdeglobals --group Icons --key Theme "Papirus-Dark"
-run_as_user kwriteconfig5 --file kdeglobals --group General --key font "Roboto,10,-1,5,50,0,0,0,0,0"
-run_as_user kwriteconfig5 --file kdeglobals --group General --key menuFont "Roboto,10,-1,5,50,0,0,0,0,0"
-run_as_user kwriteconfig5 --file kdeglobals --group WM --key activeFont "Roboto,10,-1,5,75,0,0,0,0,0"
+run_as_user kwriteconfig5 --file kdeglobals --group KDE --key SingleClick false
+run_as_user kwriteconfig5 --file kdeglobals --group General --key font "${UI_FONT},10,-1,5,50,0,0,0,0,0"
+run_as_user kwriteconfig5 --file kdeglobals --group General --key menuFont "${UI_FONT},10,-1,5,50,0,0,0,0,0"
+run_as_user kwriteconfig5 --file kdeglobals --group WM --key activeFont "${UI_FONT},10,-1,5,75,0,0,0,0,0"
 
-# Botões estilo macOS à esquerda + Efeitos (Blur, Magic Lamp, Mission Control/Overview)
+# Botões estilo macOS à esquerda + Efeitos (Blur, Magic Lamp, Mission Control)
 run_as_user kwriteconfig5 --file kwinrc --group Compositing --key Enabled true
 run_as_user kwriteconfig5 --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "XIA"
 run_as_user kwriteconfig5 --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight ""
 run_as_user kwriteconfig5 --file kwinrc --group org.kde.kdecoration2 --key BorderSize "None"
+run_as_user kwriteconfig5 --file kwinrc --group org.kde.kdecoration2 --key BorderSizeAuto false
 run_as_user kwriteconfig5 --file kwinrc --group Plugins --key blurEnabled true
 run_as_user kwriteconfig5 --file kwinrc --group Plugins --key contrastEnabled true
 run_as_user kwriteconfig5 --file kwinrc --group Plugins --key magiclampEnabled true
 run_as_user kwriteconfig5 --file kwinrc --group Plugins --key overviewEnabled true
 run_as_user kwriteconfig5 --file kwinrc --group Plugins --key slidingpopupsEnabled true
+run_as_user kwriteconfig5 --file kwinrc --group Effect-blur --key BlurStrength 12
+run_as_user kwriteconfig5 --file kwinrc --group Effect-blur --key NoiseStrength 2
 
-# Window Tiling estilo macOS Sequoia (com margem de 8px entre janelas) + Canto Ativo Mission Control
+# Window Tiling estilo macOS Sequoia + Canto Ativo Mission Control
 run_as_user kwriteconfig5 --file kwinrc --group Tiling --key padding 8
 run_as_user kwriteconfig5 --file kwinrc --group Windows --key ElectricBorderTiling true
+run_as_user kwriteconfig5 --file kwinrc --group Windows --key ElectricBorderMaximize true
 run_as_user kwriteconfig5 --file kwinrc --group ElectricBorders --key TopLeft "Overview"
 
-# Spotlight (KRunner) centralizado
+# Spotlight (KRunner) flutuante centralizado
 run_as_user kwriteconfig5 --file krunnerrc --group General --key FreeFloating true
 
-echo ">>> [7/8] Detectando atalho do Spotify para o Dock..."
-SPOTIFY_DESKTOP="applications:spotify.desktop"
-if [ ! -f /usr/share/applications/spotify.desktop ] && [ -f /var/lib/flatpak/exports/share/applications/com.spotify.Client.desktop ]; then
-    SPOTIFY_DESKTOP="applications:com.spotify.Client.desktop"
+echo ">>> [7/8] Montando lista validada de aplicativos para o Dock..."
+LAUNCHERS_LIST=()
+add_launcher() {
+    local file_path="$1"
+    local desktop_id="$2"
+    if [ -f "$file_path" ]; then
+        LAUNCHERS_LIST+=("'applications:${desktop_id}'")
+    fi
+}
+
+add_launcher "/usr/share/applications/org.kde.dolphin.desktop" "org.kde.dolphin.desktop"
+add_launcher "/usr/share/applications/brave-browser.desktop" "brave-browser.desktop"
+
+if [ -f "/usr/share/applications/spotify.desktop" ]; then
+    add_launcher "/usr/share/applications/spotify.desktop" "spotify.desktop"
+elif [ -f "/var/lib/flatpak/exports/share/applications/com.spotify.Client.desktop" ]; then
+    add_launcher "/var/lib/flatpak/exports/share/applications/com.spotify.Client.desktop" "com.spotify.Client.desktop"
 fi
+
+add_launcher "/usr/share/applications/kerigma-ia.desktop" "kerigma-ia.desktop"
+add_launcher "/usr/share/applications/kerigma-wikipedia.desktop" "kerigma-wikipedia.desktop"
+add_launcher "/usr/share/applications/org.kde.konsole.desktop" "org.kde.konsole.desktop"
+add_launcher "/usr/share/applications/systemsettings.desktop" "systemsettings.desktop"
+add_launcher "/usr/share/applications/kerigma-updater.desktop" "kerigma-updater.desktop"
+
+LAUNCHERS_JS="$(IFS=,; echo "${LAUNCHERS_LIST[*]}")"
 
 echo ">>> [8/8] Construindo Barra Superior + Dock Flutuante Nativo estilo Sequoia..."
 QDBUS_BIN="$(command -v qdbus-qt5 || command -v qdbus || true)"
-if [ -n "$QDBUS_BIN" ] && pgrep -u "$TARGET_USER" plasmashell >/dev/null 2>&1; then
-    PLASMA_JS="
+if [ -n "$QDBUS_BIN" ] && [ -n "$PLASMA_PID" ]; then
+    cat > /tmp/kerigma-plasma-layout.js << 'PLASMA_EOF'
 var allPanels = panels();
 for (var i = 0; i < allPanels.length; i++) {
     allPanels[i].remove();
 }
 
-// 1. BARRA SUPERIOR (ESTILO MACOS SEQUOIA)
+// 1. BARRA SUPERIOR (MACOS SEQUOIA)
 var topBar = new Panel;
-topBar.location = 'top';
+topBar.location = "top";
 topBar.height = 28;
-topBar.alignment = 'center';
-topBar.hiding = 'none';
+topBar.alignment = "center";
+topBar.hiding = "none";
 
-var menu = topBar.addWidget('org.kde.plasma.kickoff');
-menu.currentConfigGroup = ['General'];
-menu.writeConfig('icon', 'start-here-kde');
-menu.writeConfig('alphaSort', true);
+var menu = topBar.addWidget("org.kde.plasma.kickoff");
+menu.currentConfigGroup = ["General"];
+menu.writeConfig("icon", "/usr/share/icons/kerigma-logo.svg");
+menu.writeConfig("alphaSort", true);
 
-topBar.addWidget('org.kde.plasma.appmenu');
-topBar.addWidget('org.kde.plasma.panelspacer');
-topBar.addWidget('org.kde.plasma.systemtray');
+topBar.addWidget("org.kde.plasma.appmenu");
+topBar.addWidget("org.kde.plasma.panelspacer");
+topBar.addWidget("org.kde.plasma.systemtray");
 
-var clock = topBar.addWidget('org.kde.plasma.digitalclock');
-clock.currentConfigGroup = ['Appearance'];
-clock.writeConfig('showDate', true);
-clock.writeConfig('dateFormat', 'shortDate');
-clock.writeConfig('use24hFormat', 2);
+var clock = topBar.addWidget("org.kde.plasma.digitalclock");
+clock.currentConfigGroup = ["Appearance"];
+clock.writeConfig("showDate", true);
+clock.writeConfig("dateFormat", "shortDate");
+clock.writeConfig("use24hFormat", 2);
 
-// 2. DOCK FLUTUANTE INFERIOR NATIVO (ESTILO MACOS SEQUOIA)
+// 2. DOCK FLUTUANTE INFERIOR NATIVO (MACOS SEQUOIA)
 var dock = new Panel;
-dock.location = 'bottom';
-dock.alignment = 'center';
-dock.height = 56;
+dock.location = "bottom";
+dock.alignment = "center";
+dock.height = 58;
 dock.floating = true;
-dock.hiding = 'none';
-var screenW = screenGeometry(0).width;
-dock.minimumLength = 420;
-dock.maximumLength = Math.round(screenW * 0.85);
+dock.hiding = "none";
+
+var screenW = 1366;
+try {
+    screenW = screenGeometry(dock.screen).width;
+} catch (e) {}
+dock.minimumLength = 240;
+dock.maximumLength = Math.round(screenW * 0.88);
 
 // Launchpad (Grade de aplicativos em tela cheia)
-var launchpad = dock.addWidget('org.kde.plasma.kickerdash');
-launchpad.currentConfigGroup = ['General'];
-launchpad.writeConfig('icon', 'view-app-grid-symbolic');
+var launchpad = dock.addWidget("org.kde.plasma.kickerdash");
+launchpad.currentConfigGroup = ["General"];
+launchpad.writeConfig("icon", "view-app-grid-symbolic");
 
-// Ícones principais fixados no Dock
-var tasks = dock.addWidget('org.kde.plasma.icontasks');
-tasks.currentConfigGroup = ['General'];
-tasks.writeConfig('launchers', [
-    'applications:org.kde.dolphin.desktop',
-    'applications:brave-browser.desktop',
-    '${SPOTIFY_DESKTOP}',
-    'applications:kerigma-ia.desktop',
-    'applications:kerigma-wikipedia.desktop',
-    'applications:org.kde.konsole.desktop',
-    'applications:systemsettings.desktop',
-    'applications:kerigma-updater.desktop'
-]);
-tasks.writeConfig('indicateAudioStreams', true);
-tasks.writeConfig('iconSpacing', 1);
+// Aplicativos fixados e abertos
+var tasks = dock.addWidget("org.kde.plasma.icontasks");
+tasks.currentConfigGroup = ["General"];
+tasks.writeConfig("launchers", [__LAUNCHERS__]);
+tasks.writeConfig("indicateAudioStreams", true);
+tasks.writeConfig("iconSpacing", 1);
 
-// Lixeira no canto direito do Dock
-dock.addWidget('org.kde.plasma.trash');
+// Lixeira na ponta direita do Dock
+dock.addWidget("org.kde.plasma.trash");
 
 // 3. PAPEL DE PAREDE KERIGMA SEQUOIA
 var allDesktops = desktops();
 for (var j = 0; j < allDesktops.length; j++) {
     var d = allDesktops[j];
-    d.wallpaperPlugin = 'org.kde.image';
-    d.currentConfigGroup = ['Wallpaper', 'org.kde.image', 'General'];
-    d.writeConfig('Image', 'file:///usr/share/wallpapers/KerigmaOS/kerigma-sequoia.png');
+    d.wallpaperPlugin = "org.kde.image";
+    d.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
+    d.writeConfig("Image", "file:///usr/share/wallpapers/KerigmaOS/kerigma-sequoia.png");
 }
-"
-    run_as_user "$QDBUS_BIN" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$PLASMA_JS"
+PLASMA_EOF
+
+    sed -i "s|__LAUNCHERS__|${LAUNCHERS_JS}|g" /tmp/kerigma-plasma-layout.js
+    run_as_user "$QDBUS_BIN" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$(cat /tmp/kerigma-plasma-layout.js)"
+    rm -f /tmp/kerigma-plasma-layout.js
     run_as_user "$QDBUS_BIN" org.kde.KWin /KWin reconfigure || true
+else
+    echo ">>> Aviso: Sessão gráfica Plasma não detectada no momento. Reinicie a sessão."
 fi
 
 echo "============================================================"
