@@ -64,6 +64,9 @@ rm -f /etc/xdg/autostart/plank.desktop "$TARGET_HOME/.config/autostart/plank.des
 
 apt-get update -qq
 apt-get install -y -qq \
+    zstd \
+    python3-pyqt5 \
+    python3-requests \
     ca-certificates \
     curl \
     gnupg \
@@ -117,71 +120,36 @@ if ! command -v spotify >/dev/null 2>&1 && [ ! -f /var/lib/flatpak/exports/share
     fi
 fi
 
-echo ">>> [3/8] Configurando Kerigma IA (Ollama + Gemma) e Wikipédia Offline..."
+echo ">>> [3/8] Configurando Kerigma IA (App Gráfico + Ollama Local) e Wikipédia Offline..."
 if ! command -v ollama >/dev/null 2>&1; then
     curl -fsSL https://ollama.com/install.sh | sh || true
 fi
+chmod 755 /usr/local/bin/ollama /usr/bin/ollama 2>/dev/null || true
+chmod -R a+rX /usr/local/lib/ollama 2>/dev/null || true
 systemctl enable --now ollama 2>/dev/null || true
+
+IA_APP_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/apps/kerigma-ia/kerigma-ia.py"
+curl -fsSL "$IA_APP_URL" -o /usr/local/bin/kerigma-ia-gui
+python3 -m py_compile /usr/local/bin/kerigma-ia-gui
+chmod +x /usr/local/bin/kerigma-ia-gui
 
 cat > /usr/local/bin/kerigma-ia << 'EOF'
 #!/bin/bash
-echo "============================================================"
-echo "   KERIGMA IA - ASSISTENTE LOCAL OFFLINE (GEMMA)"
-echo "============================================================"
-
-pause_on_exit() {
-    echo ""
-    read -p "Pressione ENTER para fechar..."
-}
-
-if ! command -v ollama >/dev/null 2>&1; then
-    echo "ERRO: Ollama não está instalado no sistema."
-    pause_on_exit
-    exit 1
-fi
-
-if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-    echo ">>> Iniciando motor local do Ollama..."
-    nohup ollama serve >/tmp/ollama-kerigma.log 2>&1 &
-
-    READY=0
-    for i in $(seq 1 15); do
-        if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-            READY=1
-            break
-        fi
-        sleep 1
-    done
-
-    if [ "$READY" -eq 0 ]; then
-        echo "ERRO: O motor Ollama não respondeu após 15 segundos."
-        tail -n 15 /tmp/ollama-kerigma.log 2>/dev/null || true
-        pause_on_exit
-        exit 1
-    fi
-fi
-
-MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && $1 ~ /^gemma/ {print $1; exit}')"
-if [ -z "$MODEL" ]; then
-    echo ">>> Primeira execução: baixando modelo leve Gemma offline..."
-    if ollama pull gemma3n:e2b; then
-        MODEL="gemma3n:e2b"
-    elif ollama pull gemma3:4b; then
-        MODEL="gemma3:4b"
-    elif ollama pull gemma2:2b; then
-        MODEL="gemma2:2b"
-    else
-        echo "ERRO: Falha ao baixar o modelo Gemma. Verifique sua internet."
-        pause_on_exit
-        exit 1
-    fi
-fi
-
-echo ">>> Modelo ativo: $MODEL (digite /bye para sair)"
-echo ""
-ollama run "$MODEL" || pause_on_exit
+exec python3 /usr/local/bin/kerigma-ia-gui "$@"
 EOF
 chmod +x /usr/local/bin/kerigma-ia
+
+cat > /usr/share/applications/kerigma-ia.desktop << 'EOF'
+[Desktop Entry]
+Type=Application
+Name=Kerigma IA
+Comment=Assistente de Inteligência Artificial local com histórico salvo
+Exec=/usr/local/bin/kerigma-ia-gui
+Icon=applications-science
+Terminal=false
+Categories=Utility;Development;
+EOF
+chmod 644 /usr/share/applications/kerigma-ia.desktop
 
 mkdir -p /opt/kerigma/wikipedia "$TARGET_HOME/Wikipedia"
 chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/Wikipedia"
