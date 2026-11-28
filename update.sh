@@ -128,14 +128,39 @@ cat > /usr/local/bin/kerigma-ia << 'EOF'
 echo "============================================================"
 echo "   KERIGMA IA - ASSISTENTE LOCAL OFFLINE (GEMMA)"
 echo "============================================================"
+
+pause_on_exit() {
+    echo ""
+    read -p "Pressione ENTER para fechar..."
+}
+
 if ! command -v ollama >/dev/null 2>&1; then
-    echo "Ollama não encontrado. Execute 'kerigma-update'."
-    read -p "Pressione ENTER para sair..."
+    echo "ERRO: Ollama não está instalado no sistema."
+    pause_on_exit
     exit 1
 fi
-if ! pgrep -x ollama >/dev/null 2>&1; then
-    sudo systemctl start ollama 2>/dev/null || (nohup ollama serve >/dev/null 2>&1 & sleep 2)
+
+if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    echo ">>> Iniciando motor local do Ollama..."
+    nohup ollama serve >/tmp/ollama-kerigma.log 2>&1 &
+
+    READY=0
+    for i in $(seq 1 15); do
+        if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            READY=1
+            break
+        fi
+        sleep 1
+    done
+
+    if [ "$READY" -eq 0 ]; then
+        echo "ERRO: O motor Ollama não respondeu após 15 segundos."
+        tail -n 15 /tmp/ollama-kerigma.log 2>/dev/null || true
+        pause_on_exit
+        exit 1
+    fi
 fi
+
 MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && $1 ~ /^gemma/ {print $1; exit}')"
 if [ -z "$MODEL" ]; then
     echo ">>> Primeira execução: baixando modelo leve Gemma offline..."
@@ -143,28 +168,20 @@ if [ -z "$MODEL" ]; then
         MODEL="gemma3n:e2b"
     elif ollama pull gemma3:4b; then
         MODEL="gemma3:4b"
-    else
-        ollama pull gemma2:2b
+    elif ollama pull gemma2:2b; then
         MODEL="gemma2:2b"
+    else
+        echo "ERRO: Falha ao baixar o modelo Gemma. Verifique sua internet."
+        pause_on_exit
+        exit 1
     fi
 fi
+
 echo ">>> Modelo ativo: $MODEL (digite /bye para sair)"
 echo ""
-ollama run "$MODEL"
+ollama run "$MODEL" || pause_on_exit
 EOF
 chmod +x /usr/local/bin/kerigma-ia
-
-cat > /usr/share/applications/kerigma-ia.desktop << 'EOF'
-[Desktop Entry]
-Type=Application
-Name=Kerigma IA
-Comment=Assistente de Inteligência Artificial local e offline
-Exec=konsole -e /usr/local/bin/kerigma-ia
-Icon=applications-science
-Terminal=false
-Categories=Utility;Development;
-EOF
-chmod 644 /usr/share/applications/kerigma-ia.desktop
 
 mkdir -p /opt/kerigma/wikipedia "$TARGET_HOME/Wikipedia"
 chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/Wikipedia"
