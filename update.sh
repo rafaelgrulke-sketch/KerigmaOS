@@ -120,7 +120,7 @@ if ! command -v spotify >/dev/null 2>&1 && [ ! -f /var/lib/flatpak/exports/share
     fi
 fi
 
-echo ">>> [3/8] Configurando Kerigma IA v2.0 (App Gráfico + Menu Global) e Wikipédia Offline..."
+echo ">>> [3/8] Configurando Kerigma IA v2.1 e Kerigma Wikipédia (Gerenciador Offline)..."
 if ! command -v ollama >/dev/null 2>&1; then
     curl -fsSL https://ollama.com/install.sh | sh || true
 fi
@@ -128,7 +128,7 @@ chmod 755 /usr/local/bin/ollama /usr/bin/ollama 2>/dev/null || true
 chmod -R a+rX /usr/local/lib/ollama 2>/dev/null || true
 systemctl enable --now ollama 2>/dev/null || true
 
-# Baixa e valida o app gráfico do seu repositório (sem baixar modelos de novo)
+# 1. Kerigma IA v2.1 (App Gráfico + Seletor de Modelos na 1ª execução)
 IA_APP_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/apps/kerigma-ia/kerigma-ia.py"
 curl -fsSL "$IA_APP_URL" -o /usr/local/bin/kerigma-ia-gui
 python3 -m py_compile /usr/local/bin/kerigma-ia-gui
@@ -140,7 +140,6 @@ exec python3 /usr/local/bin/kerigma-ia-gui "$@"
 EOF
 chmod +x /usr/local/bin/kerigma-ia
 
-# Gera o ícone oficial Kerigma IA (squircle macOS Sequoia com logo Kerigma OS)
 mkdir -p /usr/share/icons
 cat > /usr/share/icons/kerigma-ia-icon.svg << 'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
@@ -164,7 +163,6 @@ EOF
 rsvg-convert -w 256 -h 256 /usr/share/icons/kerigma-ia-icon.svg -o /usr/share/icons/kerigma-ia-icon.png
 chmod 644 /usr/share/icons/kerigma-ia-icon.svg /usr/share/icons/kerigma-ia-icon.png
 
-# Garante o Menu Global ativo para apps Qt na barra superior
 run_as_user kwriteconfig5 --file kded5rc --group Module-appmenu --key autoload true || true
 
 cat > /usr/share/applications/kerigma-ia.desktop << 'EOF'
@@ -179,49 +177,60 @@ Categories=Utility;Development;
 EOF
 chmod 644 /usr/share/applications/kerigma-ia.desktop
 
-# Wikipédia Offline (Kiwix)
+# 2. Kerigma Wikipédia (Downloader com escolha de edição + Abertura automática)
 mkdir -p /opt/kerigma/wikipedia "$TARGET_HOME/Wikipedia"
 chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/Wikipedia"
 
+WIKI_APP_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/apps/kerigma-wikipedia/kerigma-wikipedia.py"
+curl -fsSL "$WIKI_APP_URL" -o /usr/local/bin/kerigma-wikipedia-gui
+python3 -m py_compile /usr/local/bin/kerigma-wikipedia-gui
+chmod +x /usr/local/bin/kerigma-wikipedia-gui
+
 cat > /usr/local/bin/kerigma-wikipedia << 'EOF'
 #!/bin/bash
-if command -v kiwix-desktop >/dev/null 2>&1; then
-    exec kiwix-desktop
-fi
-ZIM_FILE="$(find /opt/kerigma/wikipedia "$HOME/Wikipedia" -maxdepth 2 -name "*.zim" 2>/dev/null | head -n 1 || true)"
-if [ -n "$ZIM_FILE" ]; then
-    pkill -x kiwix-serve 2>/dev/null || true
-    nohup kiwix-serve --port=8090 "$ZIM_FILE" >/dev/null 2>&1 &
-    sleep 1
-    xdg-open "http://localhost:8090" >/dev/null 2>&1 &
-else
-    konsole -e bash -c '
-        echo "============================================================"
-        echo "   WIKIPÉDIA OFFLINE - KERIGMA OS"
-        echo "============================================================"
-        echo "Nenhum arquivo .zim encontrado em ~/Wikipedia."
-        read -p "Abrir biblioteca Kiwix para baixar a Wikipédia PT-BR? (s/N): " RESP
-        if [[ "$RESP" =~ ^[sS]$ ]]; then
-            xdg-open "https://library.kiwix.org/#lang=por&q=wikipedia" >/dev/null 2>&1 &
-            echo "Salve o arquivo .zim em ~/Wikipedia e abra o app novamente."
-        fi
-        read -p "Pressione ENTER para fechar..."
-    '
-fi
+exec python3 /usr/local/bin/kerigma-wikipedia-gui --auto "$@"
 EOF
 chmod +x /usr/local/bin/kerigma-wikipedia
+
+cat > /usr/share/icons/kerigma-wikipedia-icon.svg << 'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="wbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="55%" stop-color="#0f2b46"/>
+      <stop offset="100%" stop-color="#07131f"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#wbg)" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="5"/>
+  <path d="M58 84 L88 176 L128 108 L168 176 L198 84" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
+EOF
+rsvg-convert -w 256 -h 256 /usr/share/icons/kerigma-wikipedia-icon.svg -o /usr/share/icons/kerigma-wikipedia-icon.png
+chmod 644 /usr/share/icons/kerigma-wikipedia-icon.svg /usr/share/icons/kerigma-wikipedia-icon.png
 
 cat > /usr/share/applications/kerigma-wikipedia.desktop << 'EOF'
 [Desktop Entry]
 Type=Application
 Name=Wikipédia Offline
-Comment=Enciclopédia offline do Kerigma OS via Kiwix
+Comment=Enciclopédia offline do Kerigma OS com gerenciador integrado
 Exec=/usr/local/bin/kerigma-wikipedia
-Icon=accessories-dictionary
+Icon=/usr/share/icons/kerigma-wikipedia-icon.png
 Terminal=false
 Categories=Education;Reference;
 EOF
 chmod 644 /usr/share/applications/kerigma-wikipedia.desktop
+
+cat > /usr/share/applications/kerigma-wikipedia-manager.desktop << 'EOF'
+[Desktop Entry]
+Type=Application
+Name=Gerenciar Wikipédia Offline
+Comment=Baixar, pausar ou remover edições da Wikipédia em português
+Exec=/usr/local/bin/kerigma-wikipedia-gui
+Icon=/usr/share/icons/kerigma-wikipedia-icon.png
+Terminal=false
+Categories=Education;Settings;
+EOF
+chmod 644 /usr/share/applications/kerigma-wikipedia-manager.desktop
 
 echo ">>> [4/8] Atualizando identidade Kerigma OS e comando kerigma-update..."
 cat > /etc/os-release << EOF
