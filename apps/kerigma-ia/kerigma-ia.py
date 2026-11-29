@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================================
-# KERIGMA IA v2.0 - INTERFACE MACOS SEQUOIA COM MENU GLOBAL, LOGO E HISTÓRICO
+# KERIGMA IA v2.1 - SEQUOIA + MENU GLOBAL + HISTÓRICO + SELETOR DE MODELOS LOCAL
 # Localização no GitHub: apps/kerigma-ia/kerigma-ia.py
 # ==============================================================================
 import sys
@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QListWidget, QListWidgetItem, QTextBrowser, QTextEdit,
     QComboBox, QLabel, QDialog, QDialogButtonBox, QMessageBox, QFrame,
-    QAction, QFileDialog, QLineEdit, QStackedWidget
+    QAction, QFileDialog, QLineEdit, QStackedWidget, QProgressBar, QScrollArea
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QRectF, QPointF
 from PyQt5.QtGui import (
@@ -31,11 +31,49 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 DATA_DIR = os.path.expanduser("~/.local/share/kerigma-ia")
 DB_PATH = os.path.join(DATA_DIR, "history.db")
 ICON_PNG_PATH = "/usr/share/icons/kerigma-ia-icon.png"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
+
+RECOMMENDED_MODELS = [
+    {
+        "tag": "qwen2.5:1.5b",
+        "title": "Qwen 2.5 (1.5B) — Ultra-Leve",
+        "badge": "Mais rápido",
+        "size": "~1,0 GB • 4 GB+ RAM",
+        "desc": "Respostas quase instantâneas. Ideal para notebooks antigos ou com pouca memória RAM."
+    },
+    {
+        "tag": "llama3.2:3b",
+        "title": "Llama 3.2 (3B) — Versátil",
+        "badge": "Leve",
+        "size": "~2,0 GB • 8 GB+ RAM",
+        "desc": "Ótimo desempenho geral em conversas, resumos e textos rápidos."
+    },
+    {
+        "tag": "gemma3n:e2b",
+        "title": "Gemma 3n (e2b) — Kerigma Padrão",
+        "badge": "Recomendado",
+        "size": "~5,6 GB • 8–16 GB RAM",
+        "desc": "Modelo oficial do Kerigma OS com excelente português e bom equilíbrio em notebooks."
+    },
+    {
+        "tag": "gemma3:4b",
+        "title": "Gemma 3 (4B) — Compacto Avançado",
+        "badge": "Equilibrado",
+        "size": "~3,3 GB • 8–16 GB RAM",
+        "desc": "Alta qualidade de raciocínio e escrita ocupando menos espaço no SSD."
+    },
+    {
+        "tag": "gemma3n:e4b",
+        "title": "Gemma 3n (e4b) — Alta Capacidade",
+        "badge": "Avançado",
+        "size": "~7,5 GB • 16 GB+ RAM / GPU",
+        "desc": "Máxima inteligência offline para computadores mais potentes ou com placa de vídeo dedicada."
+    },
+]
 
 
 # ------------------------------------------------------------------------------
-# LOGO VETORIAL DO KERIGMA OS (COM FALLBACK SE O PNG AINDA NÃO EXISTIR)
+# LOGO VETORIAL DO KERIGMA OS
 # ------------------------------------------------------------------------------
 def draw_kerigma_pixmap(size: int = 64) -> QPixmap:
     pm = QPixmap(size, size)
@@ -51,8 +89,7 @@ def draw_kerigma_pixmap(size: int = 64) -> QPixmap:
     grad.setColorAt(1.0, QColor("#061018"))
 
     path = QPainterPath()
-    radius = s * 0.23
-    path.addRoundedRect(rect, radius, radius)
+    path.addRoundedRect(rect, s * 0.23, s * 0.23)
     p.fillPath(path, grad)
 
     p.setPen(QPen(QColor(94, 234, 212, 110), max(1.0, s * 0.025)))
@@ -80,8 +117,18 @@ def load_kerigma_pixmap(size: int = 64) -> QPixmap:
     return draw_kerigma_pixmap(size)
 
 
+def format_bytes(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num_bytes < 1024.0:
+            return f"{num_bytes:.1f} {unit}" if unit in ("GB", "TB") else f"{num_bytes:.0f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} PB"
+
+
 # ------------------------------------------------------------------------------
-# BANCO DE DADOS LOCAL (HISTÓRICO + MEMÓRIA + PREFERÊNCIAS DE TEMA)
+# BANCO DE DADOS LOCAL (HISTÓRICO + MEMÓRIA + PREFERÊNCIAS)
 # ------------------------------------------------------------------------------
 class ChatStorage:
     def __init__(self, db_path: str):
@@ -218,7 +265,7 @@ class ChatStorage:
 
 
 # ------------------------------------------------------------------------------
-# WORKERS ASSÍNCRONOS (OLLAMA LOCAL + STREAMING EM TEMPO REAL)
+# WORKERS ASSÍNCRONOS (OLLAMA LOCAL, CHAT STREAMING E DOWNLOAD DE MODELOS)
 # ------------------------------------------------------------------------------
 class OllamaConnectWorker(QThread):
     loaded = pyqtSignal(bool, list, str)
@@ -263,6 +310,58 @@ class OllamaConnectWorker(QThread):
         except Exception:
             pass
         return None
+
+
+class ModelPullWorker(QThread):
+    progress = pyqtSignal(str, int, int)  # status_text, completed, total
+    finished_ok = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, model_name: str):
+        super().__init__()
+        self.model_name = model_name.strip()
+        self._stop = False
+
+    def request_stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            with requests.post(
+                f"{OLLAMA_URL}/api/pull",
+                json={"name": self.model_name, "stream": True},
+                stream=True,
+                timeout=(15, 600)
+            ) as resp:
+                if resp.status_code != 200:
+                    self.failed.emit(f"Erro ao baixar '{self.model_name}' (HTTP {resp.status_code}): {resp.text[:180]}")
+                    return
+
+                for line in resp.iter_lines(decode_unicode=True):
+                    if self._stop:
+                        self.cancelled.emit(self.model_name)
+                        return
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if "error" in data:
+                        self.failed.emit(str(data["error"]))
+                        return
+                    status = data.get("status", "Baixando...")
+                    completed = int(data.get("completed", 0) or 0)
+                    total = int(data.get("total", 0) or 0)
+                    self.progress.emit(status, completed, total)
+                    if status == "success":
+                        self.finished_ok.emit(self.model_name)
+                        return
+
+            self.finished_ok.emit(self.model_name)
+        except Exception as exc:
+            self.failed.emit(f"Falha ao baixar '{self.model_name}': {exc}")
 
 
 class ChatStreamWorker(QThread):
@@ -448,7 +547,7 @@ def render_message_bubble(role: str, content: str, palette: dict, timestamp: str
 
 
 # ------------------------------------------------------------------------------
-# COMPONENTES AUXILIARES
+# DIÁLOGOS AUXILIARES (MEMÓRIA, SOBRE E GERENCIADOR / SELETOR DE MODELOS)
 # ------------------------------------------------------------------------------
 class ChatInputBox(QTextEdit):
     submit_pressed = pyqtSignal()
@@ -550,8 +649,337 @@ class AboutDialog(QDialog):
         layout.addWidget(btn_ok, alignment=Qt.AlignCenter)
 
 
+class ModelManagerDialog(QDialog):
+    models_changed = pyqtSignal(str)  # emite nome do modelo recém-baixado (ou "")
+
+    def __init__(self, installed_models: list, palette: dict, first_run: bool = False, parent=None):
+        super().__init__(parent)
+        self.installed = set(installed_models)
+        self.palette = palette
+        self.pull_worker = None
+        self.action_buttons = []
+
+        self.setWindowTitle(
+            "Configurar IA Local — Kerigma IA" if first_run else "Gerenciar Modelos Locais — Kerigma IA"
+        )
+        self.resize(680, 560)
+        self._build_ui(first_run)
+        self._apply_styles()
+
+    def _build_ui(self, first_run: bool):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(12)
+        logo = QLabel()
+        logo.setPixmap(load_kerigma_pixmap(42))
+        logo.setFixedSize(42, 42)
+        hdr_row.addWidget(logo)
+
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(2)
+        title = QLabel("Escolha sua Inteligência Artificial Local" if first_run else "Gerenciar Modelos Offline")
+        title.setObjectName("DlgTitle")
+        subtitle = QLabel(
+            "Nenhum modelo foi encontrado ainda. Escolha uma opção abaixo para baixar uma única vez e usar 100% offline:"
+            if first_run else
+            "Baixe novos modelos do Ollama ou remova modelos instalados para liberar espaço no SSD:"
+        )
+        subtitle.setObjectName("DlgSub")
+        subtitle.setWordWrap(True)
+        hdr_col.addWidget(title)
+        hdr_col.addWidget(subtitle)
+        hdr_row.addLayout(hdr_col, 1)
+        layout.addLayout(hdr_row)
+
+        # Lista rolável de modelos recomendados
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setObjectName("DlgScroll")
+
+        self.cards_container = QWidget()
+        self.cards_container.setObjectName("DlgCards")
+        self.cards_layout = QVBoxLayout(self.cards_container)
+        self.cards_layout.setContentsMargins(0, 0, 6, 0)
+        self.cards_layout.setSpacing(10)
+        scroll.setWidget(self.cards_container)
+        layout.addWidget(scroll, 1)
+
+        self._rebuild_cards()
+
+        # Campo para baixar qualquer modelo do Ollama pelo nome
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(8)
+        self.custom_input = QLineEdit()
+        self.custom_input.setObjectName("CustomInput")
+        self.custom_input.setPlaceholderText("Outro modelo do Ollama (ex.: qwen2.5:7b, mistral, phi4-mini)...")
+        custom_row.addWidget(self.custom_input, 1)
+
+        self.btn_custom_pull = QPushButton("Baixar tag")
+        self.btn_custom_pull.setObjectName("SecondaryBtn")
+        self.btn_custom_pull.setCursor(Qt.PointingHandCursor)
+        self.btn_custom_pull.clicked.connect(self._pull_custom_model)
+        custom_row.addWidget(self.btn_custom_pull)
+        layout.addLayout(custom_row)
+
+        # Barra de progresso do download
+        self.prog_frame = QFrame()
+        self.prog_frame.setObjectName("ProgFrame")
+        self.prog_frame.setVisible(False)
+        p_layout = QVBoxLayout(self.prog_frame)
+        p_layout.setContentsMargins(14, 10, 14, 10)
+        p_layout.setSpacing(6)
+
+        p_top = QHBoxLayout()
+        self.prog_label = QLabel("Preparando download...")
+        self.prog_label.setObjectName("CardTitle")
+        p_top.addWidget(self.prog_label, 1)
+
+        self.btn_cancel_pull = QPushButton("Cancelar")
+        self.btn_cancel_pull.setObjectName("DangerBtn")
+        self.btn_cancel_pull.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel_pull.clicked.connect(self._cancel_pull)
+        p_top.addWidget(self.btn_cancel_pull)
+        p_layout.addLayout(p_top)
+
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setObjectName("PullBar")
+        self.prog_bar.setRange(0, 1000)
+        self.prog_bar.setTextVisible(False)
+        self.prog_bar.setFixedHeight(9)
+        p_layout.addWidget(self.prog_bar)
+
+        layout.addWidget(self.prog_frame)
+
+        # Rodapé
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.btn_close = QPushButton("Fechar")
+        self.btn_close.setObjectName("SecondaryBtn")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.clicked.connect(self.accept)
+        foot.addWidget(self.btn_close)
+        layout.addLayout(foot)
+
+    def _apply_styles(self):
+        c = self.palette
+        self.setStyleSheet(f"""
+            QDialog, #DlgCards {{
+                background-color: {c['window_bg']};
+                color: {c['text']};
+                font-family: Inter, Roboto, sans-serif;
+            }}
+            #DlgScroll {{ background-color: transparent; }}
+            #DlgTitle {{ font-size: 17px; font-weight: 700; color: {c['text']}; }}
+            #DlgSub {{ font-size: 12px; color: {c['text_muted']}; }}
+            #ModelCard, #ProgFrame {{
+                background-color: {c['surface']};
+                border: 1px solid {c['border']};
+                border-radius: 12px;
+            }}
+            #CardTitle {{ font-size: 13px; font-weight: 600; color: {c['text']}; }}
+            #CardDesc {{ font-size: 12px; color: {c['text_muted']}; }}
+            #CardSize {{ font-size: 11px; color: {c['ai_label']}; font-weight: 600; }}
+            #BadgeAccent {{
+                background-color: {c['accent_soft']}; color: {c['ai_label']};
+                border-radius: 7px; padding: 2px 7px; font-size: 11px; font-weight: 600;
+            }}
+            #CustomInput {{
+                background-color: {c['input_bg']}; color: {c['text']};
+                border: 1px solid {c['border']}; border-radius: 9px;
+                padding: 7px 10px; font-size: 12px;
+            }}
+            #PrimaryBtn {{
+                background-color: {c['accent']}; color: #ffffff; border: none;
+                border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 600;
+            }}
+            #PrimaryBtn:hover {{ background-color: {c['accent_hover']}; }}
+            #PrimaryBtn:disabled {{ background-color: {c['border']}; color: {c['text_muted']}; }}
+            #SecondaryBtn {{
+                background-color: {c['surface']}; color: {c['text']};
+                border: 1px solid {c['border']}; border-radius: 9px;
+                padding: 7px 14px; font-size: 12px;
+            }}
+            #SecondaryBtn:hover {{ background-color: {c['surface_hover']}; }}
+            #DangerBtn {{
+                background-color: {c['danger_bg']}; color: {c['danger_fg']};
+                border: 1px solid {c['danger_border']}; border-radius: 9px;
+                padding: 6px 12px; font-size: 12px; font-weight: 600;
+            }}
+            #DangerBtn:hover {{ background-color: {c['danger_hover']}; }}
+            #PullBar {{ background-color: {c['border']}; border: none; border-radius: 4px; }}
+            #PullBar::chunk {{ background-color: {c['accent']}; border-radius: 4px; }}
+        """)
+
+    def _is_installed(self, tag: str) -> bool:
+        return tag in self.installed or f"{tag}:latest" in self.installed
+
+    def _rebuild_cards(self):
+        self.action_buttons.clear()
+        while self.cards_layout.count():
+            item = self.cards_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        downloading = self.pull_worker is not None and self.pull_worker.isRunning()
+
+        for m in RECOMMENDED_MODELS:
+            card = QFrame()
+            card.setObjectName("ModelCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 12, 14, 12)
+            row.setSpacing(12)
+
+            col = QVBoxLayout()
+            col.setSpacing(4)
+
+            top = QHBoxLayout()
+            top.setSpacing(8)
+            lbl_t = QLabel(m["title"])
+            lbl_t.setObjectName("CardTitle")
+            top.addWidget(lbl_t)
+
+            badge = QLabel("Instalado ✓" if self._is_installed(m["tag"]) else m["badge"])
+            badge.setObjectName("BadgeAccent")
+            top.addWidget(badge)
+            top.addStretch(1)
+            col.addLayout(top)
+
+            lbl_d = QLabel(m["desc"])
+            lbl_d.setObjectName("CardDesc")
+            lbl_d.setWordWrap(True)
+            col.addWidget(lbl_d)
+
+            lbl_s = QLabel(f"{m['size']}  •  tag: {m['tag']}")
+            lbl_s.setObjectName("CardSize")
+            col.addWidget(lbl_s)
+            row.addLayout(col, 1)
+
+            if self._is_installed(m["tag"]):
+                btn = QPushButton("Remover")
+                btn.setObjectName("DangerBtn")
+                btn.setFixedWidth(96)
+                btn.setEnabled(not downloading)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda checked=False, t=m["tag"]: self._delete_model(t))
+            else:
+                btn = QPushButton("Baixar")
+                btn.setObjectName("PrimaryBtn")
+                btn.setFixedWidth(96)
+                btn.setEnabled(not downloading)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda checked=False, t=m["tag"]: self._start_pull(t))
+
+            self.action_buttons.append(btn)
+            row.addWidget(btn, alignment=Qt.AlignVCenter)
+            self.cards_layout.addWidget(card)
+
+        self.cards_layout.addStretch(1)
+
+    def _set_busy(self, busy: bool):
+        for btn in self.action_buttons:
+            btn.setEnabled(not busy)
+        self.btn_custom_pull.setEnabled(not busy)
+        self.custom_input.setEnabled(not busy)
+        self.btn_close.setEnabled(not busy)
+
+    def _pull_custom_model(self):
+        tag = self.custom_input.text().strip()
+        if not tag:
+            return
+        self._start_pull(tag)
+
+    def _start_pull(self, model_tag: str):
+        self.prog_frame.setVisible(True)
+        self.prog_label.setText(f"Baixando {model_tag}...")
+        self.prog_bar.setRange(0, 0)
+        self.btn_cancel_pull.setEnabled(True)
+        self._set_busy(True)
+
+        self.pull_worker = ModelPullWorker(model_tag)
+        self.pull_worker.progress.connect(self._on_pull_progress)
+        self.pull_worker.finished_ok.connect(self._on_pull_finished)
+        self.pull_worker.cancelled.connect(self._on_pull_cancelled)
+        self.pull_worker.failed.connect(self._on_pull_failed)
+        self.pull_worker.start()
+
+    def _cancel_pull(self):
+        if self.pull_worker and self.pull_worker.isRunning():
+            self.pull_worker.request_stop()
+            self.btn_cancel_pull.setEnabled(False)
+            self.prog_label.setText("Cancelando download...")
+
+    def _on_pull_progress(self, status: str, completed: int, total: int):
+        if total > 0:
+            if self.prog_bar.maximum() == 0:
+                self.prog_bar.setRange(0, 1000)
+            pct = int((completed / total) * 1000)
+            self.prog_bar.setValue(min(1000, pct))
+            self.prog_label.setText(
+                f"{status}: {format_bytes(completed)} / {format_bytes(total)} ({(completed/total)*100:.1f}%)"
+            )
+        else:
+            self.prog_bar.setRange(0, 0)
+            self.prog_label.setText(status)
+
+    def _refresh_installed_from_api(self):
+        try:
+            resp = requests.get(f"{OLLAMA_URL}/api/tags", timeout=3)
+            if resp.status_code == 200:
+                self.installed = {m["name"] for m in resp.json().get("models", []) if "name" in m}
+        except Exception:
+            pass
+
+    def _on_pull_finished(self, model_tag: str):
+        self.prog_frame.setVisible(False)
+        self._refresh_installed_from_api()
+        self._set_busy(False)
+        self._rebuild_cards()
+        self.custom_input.clear()
+        self.models_changed.emit(model_tag)
+        QMessageBox.information(
+            self,
+            "Modelo Pronto",
+            f"O modelo '{model_tag}' foi baixado e já está pronto para uso 100% offline!"
+        )
+
+    def _on_pull_cancelled(self, model_tag: str):
+        self.prog_frame.setVisible(False)
+        self._set_busy(False)
+        self._rebuild_cards()
+
+    def _on_pull_failed(self, err: str):
+        self.prog_frame.setVisible(False)
+        self._set_busy(False)
+        self._rebuild_cards()
+        QMessageBox.warning(self, "Erro ao Baixar Modelo", err)
+
+    def _delete_model(self, model_tag: str):
+        reply = QMessageBox.question(
+            self,
+            "Remover Modelo",
+            f"Deseja apagar o modelo local '{model_tag}' do seu disco?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            resp = requests.delete(f"{OLLAMA_URL}/api/delete", json={"name": model_tag}, timeout=10)
+            if resp.status_code == 200:
+                self._refresh_installed_from_api()
+                self._rebuild_cards()
+                self.models_changed.emit("")
+            else:
+                QMessageBox.warning(self, "Erro", f"Não foi possível remover: {resp.text[:160]}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Erro", str(exc))
+
+
 # ------------------------------------------------------------------------------
-# JANELA PRINCIPAL (COM MENU GLOBAL EXPORTADO PARA A BARRA SUPERIOR DO SISTEMA)
+# JANELA PRINCIPAL DO KERIGMA IA
 # ------------------------------------------------------------------------------
 class KerigmaIAWindow(QMainWindow):
     def __init__(self):
@@ -565,6 +993,10 @@ class KerigmaIAWindow(QMainWindow):
         self.theme_name = self.storage.get_setting("theme", "dark")
         if self.theme_name not in THEMES:
             self.theme_name = "dark"
+
+        self.installed_models = []
+        self._first_run_checked = False
+        self._preferred_model_after_reload = ""
 
         self.current_conv_id = None
         self.current_messages = []
@@ -583,12 +1015,11 @@ class KerigmaIAWindow(QMainWindow):
         self._reload_sidebar()
         self._connect_ollama()
 
-    # --- MENU GLOBAL (APARECE NA BARRA SUPERIOR DO MACOS / KDE PLASMA) ---
+    # --- MENU GLOBAL (BARRA SUPERIOR DO SISTEMA) ---
     def _build_menubar(self):
         menubar = self.menuBar()
         menubar.setNativeMenuBar(True)
 
-        # Menu 1: Kerigma IA
         app_menu = menubar.addMenu("Kerigma IA")
         act_about = QAction("Sobre o Kerigma IA", self)
         act_about.triggered.connect(self._open_about_dialog)
@@ -605,7 +1036,6 @@ class KerigmaIAWindow(QMainWindow):
         act_quit.triggered.connect(self.close)
         app_menu.addAction(act_quit)
 
-        # Menu 2: Arquivo
         file_menu = menubar.addMenu("Arquivo")
         act_new = QAction("Nova Conversa", self)
         act_new.setShortcut(QKeySequence("Ctrl+N"))
@@ -623,7 +1053,6 @@ class KerigmaIAWindow(QMainWindow):
         act_del.triggered.connect(self._delete_current_chat)
         file_menu.addAction(act_del)
 
-        # Menu 3: Editar
         edit_menu = menubar.addMenu("Editar")
         act_copy_last = QAction("Copiar Última Resposta", self)
         act_copy_last.setShortcut(QKeySequence("Ctrl+Shift+C"))
@@ -634,7 +1063,6 @@ class KerigmaIAWindow(QMainWindow):
         act_clear_input.triggered.connect(lambda: self.input_box.clear())
         edit_menu.addAction(act_clear_input)
 
-        # Menu 4: Visualização
         view_menu = menubar.addMenu("Visualização")
         self.act_toggle_theme = QAction("Alternar Tema (Sequoia Escuro / Claro)", self)
         self.act_toggle_theme.setShortcut(QKeySequence("Ctrl+Shift+T"))
@@ -646,14 +1074,17 @@ class KerigmaIAWindow(QMainWindow):
         act_toggle_sidebar.triggered.connect(self._toggle_sidebar)
         view_menu.addAction(act_toggle_sidebar)
 
-        # Menu 5: Modelo
         model_menu = menubar.addMenu("Modelo")
+        act_manage_models = QAction("Gerenciar / Baixar Modelos...", self)
+        act_manage_models.setShortcut(QKeySequence("Ctrl+M"))
+        act_manage_models.triggered.connect(lambda: self._open_model_manager(first_run=False))
+        model_menu.addAction(act_manage_models)
+
         act_reload = QAction("Recarregar Modelos Locais", self)
         act_reload.setShortcut(QKeySequence("F5"))
         act_reload.triggered.connect(self._connect_ollama)
         model_menu.addAction(act_reload)
 
-        # Menu 6: Ajuda
         help_menu = menubar.addMenu("Ajuda")
         act_shortcuts = QAction("Atalhos do Teclado", self)
         act_shortcuts.triggered.connect(self._show_shortcuts)
@@ -674,7 +1105,6 @@ class KerigmaIAWindow(QMainWindow):
         side_layout.setContentsMargins(14, 16, 14, 14)
         side_layout.setSpacing(10)
 
-        # Cabeçalho com Logo oficial do Kerigma OS
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
 
@@ -693,7 +1123,6 @@ class KerigmaIAWindow(QMainWindow):
         brand_text_col.addWidget(brand_sub)
         brand_row.addLayout(brand_text_col)
         brand_row.addStretch(1)
-
         side_layout.addLayout(brand_row)
 
         self.btn_new_chat = QPushButton("+  Nova Conversa")
@@ -718,7 +1147,6 @@ class KerigmaIAWindow(QMainWindow):
         self.chat_list.itemClicked.connect(self._on_select_conversation)
         side_layout.addWidget(self.chat_list, 1)
 
-        # Ações rápidas no rodapé da barra lateral
         side_actions = QHBoxLayout()
         side_actions.setSpacing(6)
 
@@ -753,7 +1181,6 @@ class KerigmaIAWindow(QMainWindow):
         chat_layout.setContentsMargins(20, 14, 20, 16)
         chat_layout.setSpacing(12)
 
-        # Barra superior interna limpa (status + modelo + tema)
         header = QHBoxLayout()
         header.setSpacing(8)
 
@@ -788,6 +1215,14 @@ class KerigmaIAWindow(QMainWindow):
         self.model_combo.currentTextChanged.connect(self._update_welcome_model_badge)
         header.addWidget(self.model_combo)
 
+        self.btn_models = QPushButton("+")
+        self.btn_models.setObjectName("IconBtn")
+        self.btn_models.setFixedSize(34, 32)
+        self.btn_models.setToolTip("Baixar ou gerenciar modelos locais (Ctrl+M)")
+        self.btn_models.setCursor(Qt.PointingHandCursor)
+        self.btn_models.clicked.connect(lambda: self._open_model_manager(first_run=False))
+        header.addWidget(self.btn_models)
+
         self.btn_refresh = QPushButton("↻")
         self.btn_refresh.setObjectName("IconBtn")
         self.btn_refresh.setFixedSize(34, 32)
@@ -806,7 +1241,6 @@ class KerigmaIAWindow(QMainWindow):
 
         chat_layout.addLayout(header)
 
-        # Pilha central: Tela de Boas-Vindas com Logo (0) / Conversa (1)
         self.view_stack = QStackedWidget()
 
         welcome_page = QFrame()
@@ -861,7 +1295,6 @@ class KerigmaIAWindow(QMainWindow):
 
         chat_layout.addWidget(self.view_stack, 1)
 
-        # Barra de entrada estilo macOS Sequoia
         input_frame = QFrame()
         input_frame.setObjectName("InputFrame")
         input_layout = QHBoxLayout(input_frame)
@@ -906,10 +1339,7 @@ class KerigmaIAWindow(QMainWindow):
                 font-weight: 700;
                 letter-spacing: 2.5px;
             }}
-            #BrandSub {{
-                color: {c['text_muted']};
-                font-size: 11px;
-            }}
+            #BrandSub {{ color: {c['text_muted']}; font-size: 11px; }}
             #SectionLabel {{
                 color: {c['text_muted']};
                 font-size: 11px;
@@ -925,18 +1355,13 @@ class KerigmaIAWindow(QMainWindow):
                 padding: 6px 10px;
                 font-size: 12px;
             }}
-            #SearchBox:focus {{
-                border: 1px solid {c['accent']};
-            }}
+            #SearchBox:focus {{ border: 1px solid {c['accent']}; }}
             #StatusPill {{
                 background-color: {c['surface']};
                 border: 1px solid {c['border']};
                 border-radius: 14px;
             }}
-            #StatusLabel {{
-                color: {c['text_muted']};
-                font-size: 12px;
-            }}
+            #StatusLabel {{ color: {c['text_muted']}; font-size: 12px; }}
             #ChatList {{
                 background-color: transparent;
                 border: none;
@@ -944,14 +1369,8 @@ class KerigmaIAWindow(QMainWindow):
                 color: {c['text']};
                 font-size: 13px;
             }}
-            #ChatList::item {{
-                padding: 9px 10px;
-                border-radius: 9px;
-                margin-bottom: 3px;
-            }}
-            #ChatList::item:hover {{
-                background-color: {c['surface_hover']};
-            }}
+            #ChatList::item {{ padding: 9px 10px; border-radius: 9px; margin-bottom: 3px; }}
+            #ChatList::item:hover {{ background-color: {c['surface_hover']}; }}
             #ChatList::item:selected {{
                 background-color: {c['accent_soft']};
                 color: {c['text']};
@@ -977,10 +1396,7 @@ class KerigmaIAWindow(QMainWindow):
                 font-size: 12px;
                 font-weight: 600;
             }}
-            #WelcomeDesc {{
-                color: {c['text_muted']};
-                font-size: 13px;
-            }}
+            #WelcomeDesc {{ color: {c['text_muted']}; font-size: 13px; }}
             #SuggestionChip {{
                 background-color: {c['surface']};
                 color: {c['text']};
@@ -1037,9 +1453,7 @@ class KerigmaIAWindow(QMainWindow):
                 padding: 6px 8px;
                 font-size: 12px;
             }}
-            #SecondaryBtn:hover, #IconBtn:hover {{
-                background-color: {c['surface_hover']};
-            }}
+            #SecondaryBtn:hover, #IconBtn:hover {{ background-color: {c['surface_hover']}; }}
             #DangerBtn {{
                 background-color: {c['danger_bg']};
                 color: {c['danger_fg']};
@@ -1049,19 +1463,24 @@ class KerigmaIAWindow(QMainWindow):
                 font-size: 12px;
             }}
             #DangerBtn:hover {{ background-color: {c['danger_hover']}; }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 8px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {c['border']};
-                border-radius: 4px;
-            }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; }}
+            QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 4px; }}
         """)
 
     # --------------------------------------------------------------------------
-    # AÇÕES DOS MENUS E BOTÕES
+    # AÇÕES DOS MENUS E GERENCIADOR DE MODELOS
     # --------------------------------------------------------------------------
+    def _open_model_manager(self, first_run: bool = False):
+        if self.stream_worker and self.stream_worker.isRunning():
+            return
+        dlg = ModelManagerDialog(self.installed_models, self._palette(), first_run=first_run, parent=self)
+        dlg.models_changed.connect(self._on_models_changed)
+        dlg.exec_()
+
+    def _on_models_changed(self, newly_pulled: str):
+        self._preferred_model_after_reload = newly_pulled
+        self._connect_ollama()
+
     def _toggle_theme(self):
         self.theme_name = "light" if self.theme_name == "dark" else "dark"
         self.storage.set_setting("theme", self.theme_name)
@@ -1094,6 +1513,7 @@ class KerigmaIAWindow(QMainWindow):
             self,
             "Atalhos do Teclado — Kerigma IA",
             "Ctrl + N  —  Nova conversa\n"
+            "Ctrl + M  —  Gerenciar / Baixar modelos locais\n"
             "Ctrl + E  —  Exportar conversa (.md / .txt)\n"
             "Ctrl + B  —  Mostrar / Ocultar barra lateral\n"
             "Ctrl + ,  —  Memória persistente\n"
@@ -1125,7 +1545,7 @@ class KerigmaIAWindow(QMainWindow):
         if not os.path.isdir(os.path.dirname(default_path)):
             default_path = os.path.expanduser(f"~/{safe_name}.md")
 
-        file_path, selected_filter = QFileDialog.getSaveFileName(
+        file_path, _ = QFileDialog.getSaveFileName(
             self,
             "Exportar Conversa",
             default_path,
@@ -1143,8 +1563,7 @@ class KerigmaIAWindow(QMainWindow):
         for msg in self.current_messages:
             who = "Você" if msg["role"] == "user" else "Kerigma IA"
             stamp = msg.get("created_at", "")[:16]
-            header_line = f"### {who} ({stamp})" if stamp else f"### {who}"
-            lines.append(header_line)
+            lines.append(f"### {who} ({stamp})" if stamp else f"### {who}")
             lines.append(msg["content"])
             lines.append("")
 
@@ -1161,7 +1580,7 @@ class KerigmaIAWindow(QMainWindow):
         QTimer.singleShot(2500, lambda: self.status_label.setText(old_text))
 
     # --------------------------------------------------------------------------
-    # OLLAMA LOCAL (APENAS MODELOS JÁ INSTALADOS)
+    # CONEXÃO COM OLLAMA (SEM BAIXAR NADA SE JÁ EXISTIR MODELO INSTALADO)
     # --------------------------------------------------------------------------
     def _connect_ollama(self):
         self.status_dot.setStyleSheet("color: #f59e0b; font-size: 12px;")
@@ -1171,18 +1590,37 @@ class KerigmaIAWindow(QMainWindow):
         self.conn_worker.start()
 
     def _on_ollama_loaded(self, online: bool, models: list, status_msg: str):
+        self.installed_models = list(models)
         self.model_combo.clear()
+
         if online and models:
             self.status_dot.setStyleSheet("color: #22c55e; font-size: 12px;")
             self.status_label.setText(f"{status_msg} • {len(models)} modelo(s)")
             self.model_combo.addItems(models)
-            for idx, name in enumerate(models):
-                if "gemma" in name.lower():
-                    self.model_combo.setCurrentIndex(idx)
-                    break
+
+            # Prioriza modelo recém-baixado; senão prioriza Gemma já instalado
+            selected = False
+            if self._preferred_model_after_reload:
+                for idx, name in enumerate(models):
+                    if name == self._preferred_model_after_reload or name.startswith(self._preferred_model_after_reload + ":"):
+                        self.model_combo.setCurrentIndex(idx)
+                        selected = True
+                        break
+                self._preferred_model_after_reload = ""
+
+            if not selected:
+                for idx, name in enumerate(models):
+                    if "gemma" in name.lower():
+                        self.model_combo.setCurrentIndex(idx)
+                        break
+
+            self._first_run_checked = True
         elif online:
             self.status_dot.setStyleSheet("color: #f59e0b; font-size: 12px;")
-            self.status_label.setText("Ollama ativo (nenhum modelo listado)")
+            self.status_label.setText("Nenhum modelo baixado — escolha um para começar")
+            if not self._first_run_checked:
+                self._first_run_checked = True
+                QTimer.singleShot(250, lambda: self._open_model_manager(first_run=True))
         else:
             self.status_dot.setStyleSheet("color: #ef4444; font-size: 12px;")
             self.status_label.setText(status_msg)
@@ -1193,7 +1631,7 @@ class KerigmaIAWindow(QMainWindow):
         if model_name:
             self.welcome_badge.setText(f"Modelo local pronto: {model_name}")
         else:
-            self.welcome_badge.setText("Aguardando conexão com o Ollama local")
+            self.welcome_badge.setText("Clique no botão '+' no topo para escolher uma IA local")
 
     # --------------------------------------------------------------------------
     # HISTÓRICO DE CONVERSAS
@@ -1289,11 +1727,7 @@ class KerigmaIAWindow(QMainWindow):
 
         model = self.model_combo.currentText().strip()
         if not model:
-            QMessageBox.warning(
-                self,
-                "Nenhum modelo detectado",
-                "O Ollama local não listou nenhum modelo. Clique em '↻' para reconectar."
-            )
+            self._open_model_manager(first_run=True)
             return
 
         self.input_box.clear()
@@ -1325,6 +1759,7 @@ class KerigmaIAWindow(QMainWindow):
         self.chat_list.setEnabled(False)
         self.btn_new_chat.setEnabled(False)
         self.model_combo.setEnabled(False)
+        self.btn_models.setEnabled(False)
 
         self.stream_timer.start()
         self.stream_worker = ChatStreamWorker(model, api_messages)
@@ -1354,6 +1789,7 @@ class KerigmaIAWindow(QMainWindow):
         self.chat_list.setEnabled(True)
         self.btn_new_chat.setEnabled(True)
         self.model_combo.setEnabled(True)
+        self.btn_models.setEnabled(True)
         self.input_box.setFocus()
 
     def _on_finished(self, full_reply: str):
