@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================================
-# KERIGMA IA - INTERFACE GRÁFICA LOCAL PARA OLLAMA (COM HISTÓRICO E MEMÓRIA)
+# KERIGMA IA v2.0 - INTERFACE MACOS SEQUOIA COM MENU GLOBAL, LOGO E HISTÓRICO
 # Localização no GitHub: apps/kerigma-ia/kerigma-ia.py
 # ==============================================================================
 import sys
@@ -18,17 +18,70 @@ import requests
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QListWidget, QListWidgetItem, QTextBrowser, QTextEdit,
-    QComboBox, QLabel, QDialog, QDialogButtonBox, QMessageBox, QFrame
+    QComboBox, QLabel, QDialog, QDialogButtonBox, QMessageBox, QFrame,
+    QAction, QFileDialog, QLineEdit, QStackedWidget
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QRectF, QPointF
+from PyQt5.QtGui import (
+    QIcon, QPixmap, QPainter, QColor, QLinearGradient,
+    QPen, QPainterPath, QKeySequence
+)
 
 OLLAMA_URL = "http://127.0.0.1:11434"
 DATA_DIR = os.path.expanduser("~/.local/share/kerigma-ia")
 DB_PATH = os.path.join(DATA_DIR, "history.db")
+ICON_PNG_PATH = "/usr/share/icons/kerigma-ia-icon.png"
+APP_VERSION = "2.0"
 
 
 # ------------------------------------------------------------------------------
-# BANCO DE DADOS LOCAL (HISTÓRICO DE CONVERSAS + MEMÓRIA PERSISTENTE)
+# LOGO VETORIAL DO KERIGMA OS (COM FALLBACK SE O PNG AINDA NÃO EXISTIR)
+# ------------------------------------------------------------------------------
+def draw_kerigma_pixmap(size: int = 64) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+
+    s = float(size)
+    rect = QRectF(1.0, 1.0, s - 2.0, s - 2.0)
+    grad = QLinearGradient(0.0, 0.0, s, s)
+    grad.setColorAt(0.0, QColor("#115e59"))
+    grad.setColorAt(0.5, QColor("#0b2733"))
+    grad.setColorAt(1.0, QColor("#061018"))
+
+    path = QPainterPath()
+    radius = s * 0.23
+    path.addRoundedRect(rect, radius, radius)
+    p.fillPath(path, grad)
+
+    p.setPen(QPen(QColor(94, 234, 212, 110), max(1.0, s * 0.025)))
+    p.drawPath(path)
+
+    margin = s * 0.19
+    p.setPen(QPen(QColor(255, 255, 255, 225), max(1.6, s * 0.052)))
+    p.drawEllipse(QRectF(margin, margin, s - 2.0 * margin, s - 2.0 * margin))
+
+    k_pen = QPen(QColor("#ffffff"), max(1.8, s * 0.068), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(k_pen)
+    p.drawLine(QPointF(s * 0.39, s * 0.31), QPointF(s * 0.39, s * 0.69))
+    p.drawLine(QPointF(s * 0.39, s * 0.51), QPointF(s * 0.63, s * 0.31))
+    p.drawLine(QPointF(s * 0.47, s * 0.45), QPointF(s * 0.64, s * 0.69))
+
+    p.end()
+    return pm
+
+
+def load_kerigma_pixmap(size: int = 64) -> QPixmap:
+    if os.path.exists(ICON_PNG_PATH):
+        pm = QPixmap(ICON_PNG_PATH)
+        if not pm.isNull():
+            return pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return draw_kerigma_pixmap(size)
+
+
+# ------------------------------------------------------------------------------
+# BANCO DE DADOS LOCAL (HISTÓRICO + MEMÓRIA + PREFERÊNCIAS DE TEMA)
 # ------------------------------------------------------------------------------
 class ChatStorage:
     def __init__(self, db_path: str):
@@ -68,12 +121,29 @@ class ChatStorage:
                 )
             """)
 
-    def list_conversations(self):
+    def list_conversations(self, search: str = ""):
+        with self._connect() as conn:
+            if search.strip():
+                like = f"%{search.strip()}%"
+                cur = conn.execute(
+                    "SELECT id, title, model, updated_at FROM conversations "
+                    "WHERE title LIKE ? ORDER BY updated_at DESC, id DESC",
+                    (like,)
+                )
+            else:
+                cur = conn.execute(
+                    "SELECT id, title, model, updated_at FROM conversations "
+                    "ORDER BY updated_at DESC, id DESC"
+                )
+            return cur.fetchall()
+
+    def get_conversation(self, conv_id: int):
         with self._connect() as conn:
             cur = conn.execute(
-                "SELECT id, title, model, updated_at FROM conversations ORDER BY updated_at DESC, id DESC"
+                "SELECT id, title, model, updated_at FROM conversations WHERE id=?",
+                (conv_id,)
             )
-            return cur.fetchall()
+            return cur.fetchone()
 
     def create_conversation(self, title: str, model: str) -> int:
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -132,23 +202,23 @@ class ChatStorage:
                 (now, conv_id)
             )
 
-    def get_memory(self) -> str:
+    def get_setting(self, key: str, default: str = "") -> str:
         with self._connect() as conn:
-            cur = conn.execute("SELECT value FROM settings WHERE key='memory'")
+            cur = conn.execute("SELECT value FROM settings WHERE key=?", (key,))
             row = cur.fetchone()
-            return row[0] if row else ""
+            return row[0] if row else default
 
-    def set_memory(self, text: str):
+    def set_setting(self, key: str, value: str):
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('memory', ?) "
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (text,)
+                (key, value)
             )
 
 
 # ------------------------------------------------------------------------------
-# THREADS DE REDE (CONEXÃO COM OLLAMA E STREAMING SEM TRAVAR A INTERFACE)
+# WORKERS ASSÍNCRONOS (OLLAMA LOCAL + STREAMING EM TEMPO REAL)
 # ------------------------------------------------------------------------------
 class OllamaConnectWorker(QThread):
     loaded = pyqtSignal(bool, list, str)
@@ -156,13 +226,12 @@ class OllamaConnectWorker(QThread):
     def run(self):
         models = self._fetch_models()
         if models is not None:
-            self.loaded.emit(True, models, "Conectado ao Ollama local")
+            self.loaded.emit(True, models, "Ollama local ativo")
             return
 
-        # Tenta iniciar o serviço local caso esteja parado (sem baixar nenhum modelo)
         ollama_bin = shutil.which("ollama")
         if not ollama_bin:
-            self.loaded.emit(False, [], "Ollama não encontrado no sistema")
+            self.loaded.emit(False, [], "Ollama não encontrado")
             return
 
         try:
@@ -180,10 +249,10 @@ class OllamaConnectWorker(QThread):
             time.sleep(0.5)
             models = self._fetch_models()
             if models is not None:
-                self.loaded.emit(True, models, "Conectado ao Ollama local")
+                self.loaded.emit(True, models, "Ollama local ativo")
                 return
 
-        self.loaded.emit(False, [], "Motor Ollama offline (porta 11434 não respondeu)")
+        self.loaded.emit(False, [], "Ollama offline (porta 11434)")
 
     def _fetch_models(self):
         try:
@@ -253,24 +322,83 @@ class ChatStreamWorker(QThread):
 
 
 # ------------------------------------------------------------------------------
-# FORMATAÇÃO HTML LIMPA PARA O CHAT
+# PALETAS MACOS SEQUOIA (ESCURO E CLARO)
 # ------------------------------------------------------------------------------
-def format_markdown_to_html(text: str) -> str:
+THEMES = {
+    "dark": {
+        "name": "Sequoia Escuro",
+        "window_bg": "#0a1118",
+        "sidebar_bg": "#0f1822",
+        "border": "#1d2b38",
+        "surface": "#13202c",
+        "surface_hover": "#1b2c3b",
+        "input_bg": "#111c26",
+        "text": "#f1f5f9",
+        "text_muted": "#8da0b5",
+        "accent": "#0d9488",
+        "accent_hover": "#14b8a6",
+        "accent_soft": "#103940",
+        "user_bubble_bg": "#0f5156",
+        "user_bubble_fg": "#f8fafc",
+        "user_label": "#99f6e4",
+        "ai_bubble_bg": "#13202c",
+        "ai_bubble_fg": "#e2e8f0",
+        "ai_label": "#5eead4",
+        "code_bg": "#070d13",
+        "code_fg": "#e2e8f0",
+        "inline_code_fg": "#5eead4",
+        "danger_bg": "#2b1620",
+        "danger_fg": "#fda4af",
+        "danger_border": "#4c1d2e",
+        "danger_hover": "#3d1c2b",
+    },
+    "light": {
+        "name": "Sequoia Claro",
+        "window_bg": "#f5f7fa",
+        "sidebar_bg": "#eaeff5",
+        "border": "#d4dee8",
+        "surface": "#ffffff",
+        "surface_hover": "#e2e8f0",
+        "input_bg": "#ffffff",
+        "text": "#0f172a",
+        "text_muted": "#64748b",
+        "accent": "#0d9488",
+        "accent_hover": "#0f766e",
+        "accent_soft": "#d2f0ed",
+        "user_bubble_bg": "#0d9488",
+        "user_bubble_fg": "#ffffff",
+        "user_label": "#ccfbf1",
+        "ai_bubble_bg": "#ffffff",
+        "ai_bubble_fg": "#1e293b",
+        "ai_label": "#0f766e",
+        "code_bg": "#f1f5f9",
+        "code_fg": "#0f172a",
+        "inline_code_fg": "#0f766e",
+        "danger_bg": "#fff1f2",
+        "danger_fg": "#be123c",
+        "danger_border": "#fecdd3",
+        "danger_hover": "#ffe4e6",
+    }
+}
+
+
+def format_markdown_to_html(text: str, palette: dict) -> str:
     parts = re.split(r"```(?:[a-zA-Z0-9_+-]*)\n?(.*?)```", text, flags=re.DOTALL)
     out = []
     for i, part in enumerate(parts):
         if i % 2 == 1:
             code_escaped = html.escape(part.strip("\n"))
             out.append(
-                f'<pre style="background-color:#0b1120; color:#e2e8f0; '
-                f'padding:10px; border-radius:8px; font-family:monospace; '
-                f'white-space:pre-wrap; margin:8px 0;">{code_escaped}</pre>'
+                f'<pre style="background-color:{palette["code_bg"]}; color:{palette["code_fg"]}; '
+                f'border:1px solid {palette["border"]}; padding:10px 12px; border-radius:10px; '
+                f'font-family:monospace; font-size:13px; white-space:pre-wrap; margin:8px 0;">{code_escaped}</pre>'
             )
         else:
             escaped = html.escape(part)
             escaped = re.sub(
                 r"`([^`]+)`",
-                r'<code style="background-color:#0b1120; color:#5eead4; padding:2px 5px; border-radius:4px;">\1</code>',
+                f'<code style="background-color:{palette["code_bg"]}; color:{palette["inline_code_fg"]}; '
+                f'padding:2px 5px; border-radius:5px; font-family:monospace;">\\1</code>',
                 escaped
             )
             escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
@@ -279,17 +407,21 @@ def format_markdown_to_html(text: str) -> str:
     return "".join(out)
 
 
-def render_message_bubble(role: str, content: str) -> str:
-    body = format_markdown_to_html(content)
+def render_message_bubble(role: str, content: str, palette: dict, timestamp: str = "") -> str:
+    body = format_markdown_to_html(content, palette)
+    time_html = f' &nbsp;<span style="font-weight:normal; opacity:0.65;">{html.escape(timestamp)}</span>' if timestamp else ""
     if role == "user":
         return f"""
-        <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
+        <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:14px;">
             <tr>
                 <td width="18%"></td>
                 <td width="82%" align="right">
-                    <div style="background-color:#0f4c5c; color:#f8fafc; padding:11px 15px;
-                                border-radius:14px; text-align:left; font-size:14px; line-height:1.45;">
-                        <div style="font-size:11px; color:#99f6e4; font-weight:bold; margin-bottom:4px;">Você</div>
+                    <div style="background-color:{palette['user_bubble_bg']}; color:{palette['user_bubble_fg']};
+                                padding:12px 16px; border-radius:16px; text-align:left;
+                                font-size:14px; line-height:1.5;">
+                        <div style="font-size:11px; color:{palette['user_label']}; font-weight:bold; margin-bottom:4px;">
+                            Você{time_html}
+                        </div>
                         {body}
                     </div>
                 </td>
@@ -297,23 +429,26 @@ def render_message_bubble(role: str, content: str) -> str:
         </table>
         """
     return f"""
-    <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
+    <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:14px;">
         <tr>
-            <td width="86%" align="left">
-                <div style="background-color:#172033; color:#e2e8f0; padding:12px 15px;
-                            border-radius:14px; text-align:left; font-size:14px; line-height:1.5;">
-                    <div style="font-size:11px; color:#38bdf8; font-weight:bold; margin-bottom:4px;">Kerigma IA</div>
+            <td width="88%" align="left">
+                <div style="background-color:{palette['ai_bubble_bg']}; color:{palette['ai_bubble_fg']};
+                            border:1px solid {palette['border']}; padding:13px 16px; border-radius:16px;
+                            text-align:left; font-size:14px; line-height:1.55;">
+                    <div style="font-size:11px; color:{palette['ai_label']}; font-weight:bold; margin-bottom:5px;">
+                        Kerigma IA{time_html}
+                    </div>
                     {body}
                 </div>
             </td>
-            <td width="14%"></td>
+            <td width="12%"></td>
         </tr>
     </table>
     """
 
 
 # ------------------------------------------------------------------------------
-# WIDGETS AUXILIARES (CAMPO DE MENSAGEM + DIÁLOGO DE MEMÓRIA)
+# COMPONENTES AUXILIARES
 # ------------------------------------------------------------------------------
 class ChatInputBox(QTextEdit):
     submit_pressed = pyqtSignal()
@@ -327,34 +462,35 @@ class ChatInputBox(QTextEdit):
 
 
 class MemoryDialog(QDialog):
-    def __init__(self, current_memory: str, parent=None):
+    def __init__(self, current_memory: str, palette: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Memória Persistente — Kerigma IA")
         self.resize(520, 340)
-        self.setStyleSheet("""
-            QDialog { background-color: #0f172a; color: #f8fafc; }
-            QLabel { color: #cbd5e1; font-size: 13px; }
-            QTextEdit {
-                background-color: #1e293b; color: #f8fafc; border: 1px solid #334155;
-                border-radius: 10px; padding: 10px; font-size: 13px;
-            }
-            QPushButton {
-                background-color: #0d9488; color: #ffffff; border: none;
-                border-radius: 8px; padding: 7px 16px; font-weight: bold;
-            }
-            QPushButton:hover { background-color: #14b8a6; }
+        self.setStyleSheet(f"""
+            QDialog {{ background-color: {palette['window_bg']}; color: {palette['text']}; }}
+            QLabel {{ color: {palette['text_muted']}; font-size: 13px; }}
+            QTextEdit {{
+                background-color: {palette['input_bg']}; color: {palette['text']};
+                border: 1px solid {palette['border']}; border-radius: 10px;
+                padding: 10px; font-size: 13px;
+            }}
+            QPushButton {{
+                background-color: {palette['accent']}; color: #ffffff; border: none;
+                border-radius: 8px; padding: 7px 16px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {palette['accent_hover']}; }}
         """)
 
         layout = QVBoxLayout(self)
         info = QLabel(
-            "Escreva fatos ou preferências que a Kerigma IA deve lembrar em todas as conversas\n"
-            "(ex.: seu nome, idioma preferido, projetos ou estilo de resposta):"
+            "Defina preferências ou fatos fixos que a Kerigma IA deve lembrar em todas as conversas\n"
+            "(ex.: seu nome, idioma, projetos ou estilo de resposta):"
         )
         info.setWordWrap(True)
         layout.addWidget(info)
 
         self.editor = QTextEdit()
-        self.editor.setPlaceholderText("Ex.: Responda sempre em português do Brasil de forma direta e objetiva.")
+        self.editor.setPlaceholderText("Ex.: Responda sempre em português do Brasil de forma clara e direta.")
         self.editor.setPlainText(current_memory)
         layout.addWidget(self.editor)
 
@@ -369,17 +505,67 @@ class MemoryDialog(QDialog):
         return self.editor.toPlainText().strip()
 
 
+class AboutDialog(QDialog):
+    def __init__(self, palette: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Sobre o Kerigma IA")
+        self.setFixedSize(360, 270)
+        self.setStyleSheet(f"""
+            QDialog {{ background-color: {palette['window_bg']}; color: {palette['text']}; }}
+            QLabel {{ color: {palette['text']}; }}
+            QPushButton {{
+                background-color: {palette['accent']}; color: #ffffff; border: none;
+                border-radius: 8px; padding: 6px 20px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {palette['accent_hover']}; }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignCenter)
+        layout.setSpacing(8)
+
+        logo = QLabel()
+        logo.setPixmap(load_kerigma_pixmap(76))
+        logo.setAlignment(Qt.AlignCenter)
+        layout.addWidget(logo)
+
+        title = QLabel("Kerigma IA")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet("font-size: 20px; font-weight: 700; letter-spacing: 1px;")
+        layout.addWidget(title)
+
+        sub = QLabel(f"Versão {APP_VERSION} • Kerigma OS Sequoia Edition")
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setStyleSheet(f"font-size: 12px; color: {palette['text_muted']};")
+        layout.addWidget(sub)
+
+        desc = QLabel("Assistente 100% local e privado via Ollama.\nHistórico salvo localmente em SQLite.")
+        desc.setAlignment(Qt.AlignCenter)
+        desc.setStyleSheet(f"font-size: 12px; color: {palette['text_muted']}; padding: 6px 0;")
+        layout.addWidget(desc)
+
+        btn_ok = QPushButton("OK")
+        btn_ok.setCursor(Qt.PointingHandCursor)
+        btn_ok.clicked.connect(self.accept)
+        layout.addWidget(btn_ok, alignment=Qt.AlignCenter)
+
+
 # ------------------------------------------------------------------------------
-# JANELA PRINCIPAL DO KERIGMA IA
+# JANELA PRINCIPAL (COM MENU GLOBAL EXPORTADO PARA A BARRA SUPERIOR DO SISTEMA)
 # ------------------------------------------------------------------------------
 class KerigmaIAWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Kerigma IA")
-        self.resize(1060, 680)
+        self.setWindowIcon(QIcon(load_kerigma_pixmap(128)))
+        self.resize(1100, 700)
         self.setMinimumSize(780, 520)
 
         self.storage = ChatStorage(DB_PATH)
+        self.theme_name = self.storage.get_setting("theme", "dark")
+        if self.theme_name not in THEMES:
+            self.theme_name = "dark"
+
         self.current_conv_id = None
         self.current_messages = []
         self.stream_worker = None
@@ -388,13 +574,90 @@ class KerigmaIAWindow(QMainWindow):
         self.base_html = ""
 
         self.stream_timer = QTimer(self)
-        self.stream_timer.setInterval(60)
+        self.stream_timer.setInterval(55)
         self.stream_timer.timeout.connect(self._flush_stream_ui)
 
+        self._build_menubar()
         self._build_ui()
         self._apply_styles()
         self._reload_sidebar()
         self._connect_ollama()
+
+    # --- MENU GLOBAL (APARECE NA BARRA SUPERIOR DO MACOS / KDE PLASMA) ---
+    def _build_menubar(self):
+        menubar = self.menuBar()
+        menubar.setNativeMenuBar(True)
+
+        # Menu 1: Kerigma IA
+        app_menu = menubar.addMenu("Kerigma IA")
+        act_about = QAction("Sobre o Kerigma IA", self)
+        act_about.triggered.connect(self._open_about_dialog)
+        app_menu.addAction(act_about)
+
+        act_memory = QAction("Memória Persistente...", self)
+        act_memory.setShortcut(QKeySequence("Ctrl+,"))
+        act_memory.triggered.connect(self._open_memory_dialog)
+        app_menu.addAction(act_memory)
+
+        app_menu.addSeparator()
+        act_quit = QAction("Sair do Kerigma IA", self)
+        act_quit.setShortcut(QKeySequence("Ctrl+Q"))
+        act_quit.triggered.connect(self.close)
+        app_menu.addAction(act_quit)
+
+        # Menu 2: Arquivo
+        file_menu = menubar.addMenu("Arquivo")
+        act_new = QAction("Nova Conversa", self)
+        act_new.setShortcut(QKeySequence("Ctrl+N"))
+        act_new.triggered.connect(self.start_new_chat)
+        file_menu.addAction(act_new)
+
+        act_export = QAction("Exportar Conversa (.md / .txt)...", self)
+        act_export.setShortcut(QKeySequence("Ctrl+E"))
+        act_export.triggered.connect(self._export_conversation)
+        file_menu.addAction(act_export)
+
+        file_menu.addSeparator()
+        act_del = QAction("Excluir Conversa Atual", self)
+        act_del.setShortcut(QKeySequence("Ctrl+Backspace"))
+        act_del.triggered.connect(self._delete_current_chat)
+        file_menu.addAction(act_del)
+
+        # Menu 3: Editar
+        edit_menu = menubar.addMenu("Editar")
+        act_copy_last = QAction("Copiar Última Resposta", self)
+        act_copy_last.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        act_copy_last.triggered.connect(self._copy_last_reply)
+        edit_menu.addAction(act_copy_last)
+
+        act_clear_input = QAction("Limpar Campo de Mensagem", self)
+        act_clear_input.triggered.connect(lambda: self.input_box.clear())
+        edit_menu.addAction(act_clear_input)
+
+        # Menu 4: Visualização
+        view_menu = menubar.addMenu("Visualização")
+        self.act_toggle_theme = QAction("Alternar Tema (Sequoia Escuro / Claro)", self)
+        self.act_toggle_theme.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        self.act_toggle_theme.triggered.connect(self._toggle_theme)
+        view_menu.addAction(self.act_toggle_theme)
+
+        act_toggle_sidebar = QAction("Mostrar / Ocultar Barra Lateral", self)
+        act_toggle_sidebar.setShortcut(QKeySequence("Ctrl+B"))
+        act_toggle_sidebar.triggered.connect(self._toggle_sidebar)
+        view_menu.addAction(act_toggle_sidebar)
+
+        # Menu 5: Modelo
+        model_menu = menubar.addMenu("Modelo")
+        act_reload = QAction("Recarregar Modelos Locais", self)
+        act_reload.setShortcut(QKeySequence("F5"))
+        act_reload.triggered.connect(self._connect_ollama)
+        model_menu.addAction(act_reload)
+
+        # Menu 6: Ajuda
+        help_menu = menubar.addMenu("Ajuda")
+        act_shortcuts = QAction("Atalhos do Teclado", self)
+        act_shortcuts.triggered.connect(self._show_shortcuts)
+        help_menu.addAction(act_shortcuts)
 
     def _build_ui(self):
         root = QWidget()
@@ -403,17 +666,35 @@ class KerigmaIAWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # --- BARRA LATERAL (HISTÓRICO) ---
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(265)
-        side_layout = QVBoxLayout(sidebar)
+        # --- BARRA LATERAL ---
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
+        self.sidebar.setFixedWidth(275)
+        side_layout = QVBoxLayout(self.sidebar)
         side_layout.setContentsMargins(14, 16, 14, 14)
         side_layout.setSpacing(10)
 
-        brand = QLabel("KERIGMA IA")
-        brand.setObjectName("BrandTitle")
-        side_layout.addWidget(brand)
+        # Cabeçalho com Logo oficial do Kerigma OS
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+
+        self.side_logo = QLabel()
+        self.side_logo.setPixmap(load_kerigma_pixmap(32))
+        self.side_logo.setFixedSize(32, 32)
+        brand_row.addWidget(self.side_logo)
+
+        brand_text_col = QVBoxLayout()
+        brand_text_col.setSpacing(0)
+        brand_title = QLabel("KERIGMA IA")
+        brand_title.setObjectName("BrandTitle")
+        brand_sub = QLabel("Kerigma OS • Offline")
+        brand_sub.setObjectName("BrandSub")
+        brand_text_col.addWidget(brand_title)
+        brand_text_col.addWidget(brand_sub)
+        brand_row.addLayout(brand_text_col)
+        brand_row.addStretch(1)
+
+        side_layout.addLayout(brand_row)
 
         self.btn_new_chat = QPushButton("+  Nova Conversa")
         self.btn_new_chat.setObjectName("PrimaryBtn")
@@ -421,7 +702,14 @@ class KerigmaIAWindow(QMainWindow):
         self.btn_new_chat.clicked.connect(self.start_new_chat)
         side_layout.addWidget(self.btn_new_chat)
 
-        hist_label = QLabel("Conversas Salvas")
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("SearchBox")
+        self.search_input.setPlaceholderText("Buscar conversas...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(lambda: self._reload_sidebar(select_conv_id=self.current_conv_id))
+        side_layout.addWidget(self.search_input)
+
+        hist_label = QLabel("Histórico")
         hist_label.setObjectName("SectionLabel")
         side_layout.addWidget(hist_label)
 
@@ -430,86 +718,166 @@ class KerigmaIAWindow(QMainWindow):
         self.chat_list.itemClicked.connect(self._on_select_conversation)
         side_layout.addWidget(self.chat_list, 1)
 
+        # Ações rápidas no rodapé da barra lateral
         side_actions = QHBoxLayout()
-        side_actions.setSpacing(8)
+        side_actions.setSpacing(6)
 
         self.btn_memory = QPushButton("Memória")
         self.btn_memory.setObjectName("SecondaryBtn")
+        self.btn_memory.setToolTip("Editar memória persistente (Ctrl+,)")
         self.btn_memory.setCursor(Qt.PointingHandCursor)
         self.btn_memory.clicked.connect(self._open_memory_dialog)
         side_actions.addWidget(self.btn_memory)
 
+        self.btn_export = QPushButton("Exportar")
+        self.btn_export.setObjectName("SecondaryBtn")
+        self.btn_export.setToolTip("Exportar conversa atual (Ctrl+E)")
+        self.btn_export.setCursor(Qt.PointingHandCursor)
+        self.btn_export.clicked.connect(self._export_conversation)
+        side_actions.addWidget(self.btn_export)
+
         self.btn_delete = QPushButton("Excluir")
         self.btn_delete.setObjectName("DangerBtn")
+        self.btn_delete.setToolTip("Apagar conversa atual")
         self.btn_delete.setCursor(Qt.PointingHandCursor)
         self.btn_delete.clicked.connect(self._delete_current_chat)
         side_actions.addWidget(self.btn_delete)
 
         side_layout.addLayout(side_actions)
-        main_layout.addWidget(sidebar)
+        main_layout.addWidget(self.sidebar)
 
-        # --- ÁREA PRINCIPAL DO CHAT ---
+        # --- ÁREA PRINCIPAL ---
         chat_area = QWidget()
         chat_area.setObjectName("ChatArea")
         chat_layout = QVBoxLayout(chat_area)
-        chat_layout.setContentsMargins(18, 14, 18, 16)
+        chat_layout.setContentsMargins(20, 14, 20, 16)
         chat_layout.setSpacing(12)
 
-        # Cabeçalho com seletor de modelo local já baixado
+        # Barra superior interna limpa (status + modelo + tema)
         header = QHBoxLayout()
-        header.setSpacing(10)
+        header.setSpacing(8)
+
+        self.btn_sidebar_toggle = QPushButton("☰")
+        self.btn_sidebar_toggle.setObjectName("IconBtn")
+        self.btn_sidebar_toggle.setFixedSize(34, 32)
+        self.btn_sidebar_toggle.setToolTip("Mostrar / Ocultar barra lateral (Ctrl+B)")
+        self.btn_sidebar_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_sidebar_toggle.clicked.connect(self._toggle_sidebar)
+        header.addWidget(self.btn_sidebar_toggle)
+
+        status_pill = QFrame()
+        status_pill.setObjectName("StatusPill")
+        pill_layout = QHBoxLayout(status_pill)
+        pill_layout.setContentsMargins(10, 4, 12, 4)
+        pill_layout.setSpacing(6)
 
         self.status_dot = QLabel("●")
-        self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
-        header.addWidget(self.status_dot)
+        self.status_dot.setStyleSheet("color: #f59e0b; font-size: 12px;")
+        pill_layout.addWidget(self.status_dot)
 
         self.status_label = QLabel("Conectando ao Ollama local...")
         self.status_label.setObjectName("StatusLabel")
-        header.addWidget(self.status_label)
-        header.addStretch(1)
+        pill_layout.addWidget(self.status_label)
+        header.addWidget(status_pill)
 
-        model_lbl = QLabel("Modelo local:")
-        model_lbl.setObjectName("StatusLabel")
-        header.addWidget(model_lbl)
+        header.addStretch(1)
 
         self.model_combo = QComboBox()
         self.model_combo.setObjectName("ModelCombo")
-        self.model_combo.setMinimumWidth(190)
+        self.model_combo.setMinimumWidth(185)
+        self.model_combo.currentTextChanged.connect(self._update_welcome_model_badge)
         header.addWidget(self.model_combo)
 
         self.btn_refresh = QPushButton("↻")
-        self.btn_refresh.setObjectName("SecondaryBtn")
-        self.btn_refresh.setToolTip("Recarregar modelos locais do Ollama")
-        self.btn_refresh.setFixedWidth(36)
+        self.btn_refresh.setObjectName("IconBtn")
+        self.btn_refresh.setFixedSize(34, 32)
+        self.btn_refresh.setToolTip("Recarregar modelos locais (F5)")
         self.btn_refresh.setCursor(Qt.PointingHandCursor)
         self.btn_refresh.clicked.connect(self._connect_ollama)
         header.addWidget(self.btn_refresh)
 
+        self.btn_theme = QPushButton("◐")
+        self.btn_theme.setObjectName("IconBtn")
+        self.btn_theme.setFixedSize(34, 32)
+        self.btn_theme.setToolTip("Alternar tema Sequoia Escuro / Claro (Ctrl+Shift+T)")
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        header.addWidget(self.btn_theme)
+
         chat_layout.addLayout(header)
 
-        # Área de mensagens
+        # Pilha central: Tela de Boas-Vindas com Logo (0) / Conversa (1)
+        self.view_stack = QStackedWidget()
+
+        welcome_page = QFrame()
+        welcome_page.setObjectName("ChatView")
+        w_layout = QVBoxLayout(welcome_page)
+        w_layout.setAlignment(Qt.AlignCenter)
+        w_layout.setSpacing(12)
+
+        self.welcome_logo = QLabel()
+        self.welcome_logo.setPixmap(load_kerigma_pixmap(84))
+        self.welcome_logo.setAlignment(Qt.AlignCenter)
+        w_layout.addWidget(self.welcome_logo)
+
+        w_title = QLabel("KERIGMA IA")
+        w_title.setObjectName("WelcomeTitle")
+        w_title.setAlignment(Qt.AlignCenter)
+        w_layout.addWidget(w_title)
+
+        self.welcome_badge = QLabel("Procurando modelo local...")
+        self.welcome_badge.setObjectName("WelcomeBadge")
+        self.welcome_badge.setAlignment(Qt.AlignCenter)
+        w_layout.addWidget(self.welcome_badge)
+
+        w_desc = QLabel("Conversas salvas automaticamente no seu PC • 100% offline")
+        w_desc.setObjectName("WelcomeDesc")
+        w_desc.setAlignment(Qt.AlignCenter)
+        w_layout.addWidget(w_desc)
+
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(10)
+        chips_row.setAlignment(Qt.AlignCenter)
+        suggestions = [
+            ("Resumir um texto", "Resuma o texto abaixo nos pontos principais:\n"),
+            ("Ajudar com código", "Me ajude a resolver um problema de programação em "),
+            ("Criar um roteiro", "Crie um passo a passo organizado sobre ")
+        ]
+        for label, prompt_prefix in suggestions:
+            chip = QPushButton(label)
+            chip.setObjectName("SuggestionChip")
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(lambda checked=False, p=prompt_prefix: self._apply_suggestion(p))
+            chips_row.addWidget(chip)
+
+        w_layout.addSpacing(8)
+        w_layout.addLayout(chips_row)
+        self.view_stack.addWidget(welcome_page)
+
         self.chat_view = QTextBrowser()
         self.chat_view.setObjectName("ChatView")
         self.chat_view.setOpenExternalLinks(True)
-        chat_layout.addWidget(self.chat_view, 1)
+        self.view_stack.addWidget(self.chat_view)
 
-        # Barra de entrada
+        chat_layout.addWidget(self.view_stack, 1)
+
+        # Barra de entrada estilo macOS Sequoia
         input_frame = QFrame()
         input_frame.setObjectName("InputFrame")
         input_layout = QHBoxLayout(input_frame)
-        input_layout.setContentsMargins(10, 8, 10, 8)
+        input_layout.setContentsMargins(12, 8, 10, 8)
         input_layout.setSpacing(10)
 
         self.input_box = ChatInputBox()
         self.input_box.setObjectName("InputBox")
-        self.input_box.setPlaceholderText("Digite sua mensagem... (Enter envia, Shift+Enter quebra linha)")
-        self.input_box.setFixedHeight(68)
+        self.input_box.setPlaceholderText("Mensagem para a Kerigma IA... (Enter envia • Shift+Enter quebra linha)")
+        self.input_box.setFixedHeight(64)
         self.input_box.submit_pressed.connect(self.send_message)
         input_layout.addWidget(self.input_box, 1)
 
         self.btn_send = QPushButton("Enviar")
         self.btn_send.setObjectName("PrimaryBtn")
-        self.btn_send.setFixedSize(94, 44)
+        self.btn_send.setFixedSize(96, 42)
         self.btn_send.setCursor(Qt.PointingHandCursor)
         self.btn_send.clicked.connect(self._on_send_or_stop)
         input_layout.addWidget(self.btn_send)
@@ -517,129 +885,286 @@ class KerigmaIAWindow(QMainWindow):
         chat_layout.addWidget(input_frame)
         main_layout.addWidget(chat_area, 1)
 
+    def _palette(self) -> dict:
+        return THEMES[self.theme_name]
+
     def _apply_styles(self):
-        self.setStyleSheet("""
-            QMainWindow, #ChatArea {
-                background-color: #0b111d;
-                color: #f8fafc;
+        c = self._palette()
+        self.setStyleSheet(f"""
+            QMainWindow, #ChatArea {{
+                background-color: {c['window_bg']};
+                color: {c['text']};
                 font-family: Inter, Roboto, sans-serif;
-            }
-            #Sidebar {
-                background-color: #111827;
-                border-right: 1px solid #1f2937;
-            }
-            #BrandTitle {
-                color: #f8fafc;
-                font-size: 16px;
+            }}
+            #Sidebar {{
+                background-color: {c['sidebar_bg']};
+                border-right: 1px solid {c['border']};
+            }}
+            #BrandTitle {{
+                color: {c['text']};
+                font-size: 14px;
                 font-weight: 700;
-                letter-spacing: 3px;
-                padding: 4px 2px 6px 2px;
-            }
-            #SectionLabel {
-                color: #94a3b8;
+                letter-spacing: 2.5px;
+            }}
+            #BrandSub {{
+                color: {c['text_muted']};
+                font-size: 11px;
+            }}
+            #SectionLabel {{
+                color: {c['text_muted']};
                 font-size: 11px;
                 font-weight: 600;
                 text-transform: uppercase;
-                padding-top: 6px;
-            }
-            #StatusLabel {
-                color: #94a3b8;
+                padding-top: 4px;
+            }}
+            #SearchBox {{
+                background-color: {c['input_bg']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 9px;
+                padding: 6px 10px;
                 font-size: 12px;
-            }
-            #ChatList {
+            }}
+            #SearchBox:focus {{
+                border: 1px solid {c['accent']};
+            }}
+            #StatusPill {{
+                background-color: {c['surface']};
+                border: 1px solid {c['border']};
+                border-radius: 14px;
+            }}
+            #StatusLabel {{
+                color: {c['text_muted']};
+                font-size: 12px;
+            }}
+            #ChatList {{
                 background-color: transparent;
                 border: none;
                 outline: none;
-                color: #cbd5e1;
+                color: {c['text']};
                 font-size: 13px;
-            }
-            #ChatList::item {
-                padding: 10px 10px;
-                border-radius: 8px;
+            }}
+            #ChatList::item {{
+                padding: 9px 10px;
+                border-radius: 9px;
                 margin-bottom: 3px;
-            }
-            #ChatList::item:hover {
-                background-color: #1e293b;
-            }
-            #ChatList::item:selected {
-                background-color: #0f3d4c;
-                color: #ffffff;
+            }}
+            #ChatList::item:hover {{
+                background-color: {c['surface_hover']};
+            }}
+            #ChatList::item:selected {{
+                background-color: {c['accent_soft']};
+                color: {c['text']};
                 font-weight: 600;
-            }
-            #ChatView {
-                background-color: #0e1626;
-                border: 1px solid #1e293b;
-                border-radius: 14px;
+            }}
+            #ChatView {{
+                background-color: {c['window_bg']};
+                border: 1px solid {c['border']};
+                border-radius: 16px;
                 padding: 14px;
-            }
-            #InputFrame {
-                background-color: #131c2e;
-                border: 1px solid #263349;
+            }}
+            #WelcomeTitle {{
+                color: {c['text']};
+                font-size: 26px;
+                font-weight: 300;
+                letter-spacing: 6px;
+            }}
+            #WelcomeBadge {{
+                color: {c['ai_label']};
+                background-color: {c['accent_soft']};
+                border-radius: 12px;
+                padding: 5px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            #WelcomeDesc {{
+                color: {c['text_muted']};
+                font-size: 13px;
+            }}
+            #SuggestionChip {{
+                background-color: {c['surface']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
                 border-radius: 14px;
-            }
-            #InputBox {
+                padding: 8px 14px;
+                font-size: 12px;
+            }}
+            #SuggestionChip:hover {{
+                background-color: {c['surface_hover']};
+                border: 1px solid {c['accent']};
+            }}
+            #InputFrame {{
+                background-color: {c['input_bg']};
+                border: 1px solid {c['border']};
+                border-radius: 16px;
+            }}
+            #InputBox {{
                 background-color: transparent;
                 border: none;
-                color: #f8fafc;
+                color: {c['text']};
                 font-size: 14px;
-            }
-            #ModelCombo {
-                background-color: #162033;
-                color: #f8fafc;
-                border: 1px solid #2a3952;
-                border-radius: 8px;
+            }}
+            #ModelCombo {{
+                background-color: {c['surface']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 9px;
                 padding: 5px 10px;
                 font-size: 12px;
-            }
-            #ModelCombo QAbstractItemView {
-                background-color: #162033;
-                color: #f8fafc;
-                selection-background-color: #0d9488;
-            }
-            #PrimaryBtn {
-                background-color: #0d9488;
+            }}
+            #ModelCombo QAbstractItemView {{
+                background-color: {c['surface']};
+                color: {c['text']};
+                selection-background-color: {c['accent']};
+                selection-color: #ffffff;
+            }}
+            #PrimaryBtn {{
+                background-color: {c['accent']};
                 color: #ffffff;
                 border: none;
-                border-radius: 9px;
+                border-radius: 10px;
                 padding: 9px 14px;
                 font-size: 13px;
                 font-weight: 600;
-            }
-            #PrimaryBtn:hover { background-color: #14b8a6; }
-            #PrimaryBtn:disabled { background-color: #334155; color: #94a3b8; }
-            #SecondaryBtn {
-                background-color: #1e293b;
-                color: #e2e8f0;
-                border: 1px solid #334155;
-                border-radius: 8px;
-                padding: 7px 10px;
+            }}
+            #PrimaryBtn:hover {{ background-color: {c['accent_hover']}; }}
+            #PrimaryBtn:disabled {{ background-color: {c['border']}; color: {c['text_muted']}; }}
+            #SecondaryBtn, #IconBtn {{
+                background-color: {c['surface']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 9px;
+                padding: 6px 8px;
                 font-size: 12px;
-            }
-            #SecondaryBtn:hover { background-color: #293548; }
-            #DangerBtn {
-                background-color: #2a1822;
-                color: #fda4af;
-                border: 1px solid #4c1d2e;
-                border-radius: 8px;
-                padding: 7px 10px;
+            }}
+            #SecondaryBtn:hover, #IconBtn:hover {{
+                background-color: {c['surface_hover']};
+            }}
+            #DangerBtn {{
+                background-color: {c['danger_bg']};
+                color: {c['danger_fg']};
+                border: 1px solid {c['danger_border']};
+                border-radius: 9px;
+                padding: 6px 8px;
                 font-size: 12px;
-            }
-            #DangerBtn:hover { background-color: #3f1d2e; }
-            QScrollBar:vertical {
+            }}
+            #DangerBtn:hover {{ background-color: {c['danger_hover']}; }}
+            QScrollBar:vertical {{
                 background: transparent;
                 width: 8px;
-            }
-            QScrollBar::handle:vertical {
-                background: #334155;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {c['border']};
                 border-radius: 4px;
-            }
+            }}
         """)
 
     # --------------------------------------------------------------------------
-    # CONEXÃO COM MODELOS LOCAIS JÁ BAIXADOS (SEM BAIXAR NADA DE NOVO)
+    # AÇÕES DOS MENUS E BOTÕES
+    # --------------------------------------------------------------------------
+    def _toggle_theme(self):
+        self.theme_name = "light" if self.theme_name == "dark" else "dark"
+        self.storage.set_setting("theme", self.theme_name)
+        self._apply_styles()
+        if self.current_messages:
+            self._render_full_conversation()
+
+    def _toggle_sidebar(self):
+        self.sidebar.setVisible(not self.sidebar.isVisible())
+
+    def _apply_suggestion(self, prefix: str):
+        self.input_box.setPlainText(prefix)
+        cursor = self.input_box.textCursor()
+        cursor.movePosition(cursor.End)
+        self.input_box.setTextCursor(cursor)
+        self.input_box.setFocus()
+
+    def _open_memory_dialog(self):
+        dlg = MemoryDialog(self.storage.get_setting("memory", ""), self._palette(), self)
+        if dlg.exec_() == QDialog.Accepted:
+            self.storage.set_setting("memory", dlg.memory_text())
+            self._flash_status("Memória persistente salva")
+
+    def _open_about_dialog(self):
+        dlg = AboutDialog(self._palette(), self)
+        dlg.exec_()
+
+    def _show_shortcuts(self):
+        QMessageBox.information(
+            self,
+            "Atalhos do Teclado — Kerigma IA",
+            "Ctrl + N  —  Nova conversa\n"
+            "Ctrl + E  —  Exportar conversa (.md / .txt)\n"
+            "Ctrl + B  —  Mostrar / Ocultar barra lateral\n"
+            "Ctrl + ,  —  Memória persistente\n"
+            "Ctrl + Shift + T  —  Alternar tema Escuro / Claro\n"
+            "Ctrl + Shift + C  —  Copiar última resposta\n"
+            "F5  —  Recarregar modelos locais\n"
+            "Enter / Shift + Enter  —  Enviar / Quebrar linha"
+        )
+
+    def _copy_last_reply(self):
+        for msg in reversed(self.current_messages):
+            if msg["role"] == "assistant":
+                QApplication.clipboard().setText(msg["content"])
+                self._flash_status("Última resposta copiada")
+                return
+        self._flash_status("Nenhuma resposta para copiar")
+
+    def _export_conversation(self):
+        if not self.current_messages:
+            QMessageBox.information(self, "Exportar Conversa", "Abra ou inicie uma conversa antes de exportar.")
+            return
+
+        conv = self.storage.get_conversation(self.current_conv_id) if self.current_conv_id else None
+        title = conv[1] if conv else "Conversa Kerigma IA"
+        model = conv[2] if conv else self.model_combo.currentText()
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")[:40] or "conversa-kerigma-ia"
+
+        default_path = os.path.expanduser(f"~/Documentos/{safe_name}.md")
+        if not os.path.isdir(os.path.dirname(default_path)):
+            default_path = os.path.expanduser(f"~/{safe_name}.md")
+
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Exportar Conversa",
+            default_path,
+            "Markdown (*.md);;Texto Simples (*.txt)"
+        )
+        if not file_path:
+            return
+
+        lines = [
+            f"# {title}",
+            f"- Modelo: {model}",
+            f"- Exportado em: {datetime.datetime.now().strftime('%d/%m/%Y %H:%M')}",
+            ""
+        ]
+        for msg in self.current_messages:
+            who = "Você" if msg["role"] == "user" else "Kerigma IA"
+            stamp = msg.get("created_at", "")[:16]
+            header_line = f"### {who} ({stamp})" if stamp else f"### {who}"
+            lines.append(header_line)
+            lines.append(msg["content"])
+            lines.append("")
+
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            self._flash_status(f"Exportado: {os.path.basename(file_path)}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Erro ao Exportar", str(exc))
+
+    def _flash_status(self, message: str):
+        old_text = self.status_label.text()
+        self.status_label.setText(f"✓ {message}")
+        QTimer.singleShot(2500, lambda: self.status_label.setText(old_text))
+
+    # --------------------------------------------------------------------------
+    # OLLAMA LOCAL (APENAS MODELOS JÁ INSTALADOS)
     # --------------------------------------------------------------------------
     def _connect_ollama(self):
-        self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
+        self.status_dot.setStyleSheet("color: #f59e0b; font-size: 12px;")
         self.status_label.setText("Conectando ao Ollama local...")
         self.conn_worker = OllamaConnectWorker()
         self.conn_worker.loaded.connect(self._on_ollama_loaded)
@@ -648,30 +1173,34 @@ class KerigmaIAWindow(QMainWindow):
     def _on_ollama_loaded(self, online: bool, models: list, status_msg: str):
         self.model_combo.clear()
         if online and models:
-            self.status_dot.setStyleSheet("color: #22c55e; font-size: 14px;")
-            self.status_label.setText(f"{status_msg} ({len(models)} modelo(s) offline)")
+            self.status_dot.setStyleSheet("color: #22c55e; font-size: 12px;")
+            self.status_label.setText(f"{status_msg} • {len(models)} modelo(s)")
             self.model_combo.addItems(models)
-            # Seleciona automaticamente o primeiro modelo Gemma já instalado
             for idx, name in enumerate(models):
                 if "gemma" in name.lower():
                     self.model_combo.setCurrentIndex(idx)
                     break
         elif online:
-            self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
-            self.status_label.setText("Ollama ativo, mas nenhum modelo encontrado.")
+            self.status_dot.setStyleSheet("color: #f59e0b; font-size: 12px;")
+            self.status_label.setText("Ollama ativo (nenhum modelo listado)")
         else:
-            self.status_dot.setStyleSheet("color: #ef4444; font-size: 14px;")
+            self.status_dot.setStyleSheet("color: #ef4444; font-size: 12px;")
             self.status_label.setText(status_msg)
 
-        if self.current_conv_id is None and not self.current_messages:
-            self._render_welcome_screen()
+        self._update_welcome_model_badge(self.model_combo.currentText())
+
+    def _update_welcome_model_badge(self, model_name: str):
+        if model_name:
+            self.welcome_badge.setText(f"Modelo local pronto: {model_name}")
+        else:
+            self.welcome_badge.setText("Aguardando conexão com o Ollama local")
 
     # --------------------------------------------------------------------------
-    # GERENCIAMENTO DO HISTÓRICO DE CONVERSAS
+    # HISTÓRICO DE CONVERSAS
     # --------------------------------------------------------------------------
     def _reload_sidebar(self, select_conv_id=None):
         self.chat_list.clear()
-        convs = self.storage.list_conversations()
+        convs = self.storage.list_conversations(self.search_input.text())
         for conv_id, title, model, updated_at in convs:
             short_date = updated_at[:16]
             item = QListWidgetItem(f"{title}\n{short_date}")
@@ -686,7 +1215,7 @@ class KerigmaIAWindow(QMainWindow):
         self.current_conv_id = None
         self.current_messages = []
         self.chat_list.clearSelection()
-        self._render_welcome_screen()
+        self.view_stack.setCurrentIndex(0)
         self.input_box.setFocus()
 
     def _on_select_conversation(self, item: QListWidgetItem):
@@ -719,34 +1248,21 @@ class KerigmaIAWindow(QMainWindow):
             self.current_conv_id = None
             self.current_messages = []
             self._reload_sidebar()
-            self._render_welcome_screen()
-
-    def _open_memory_dialog(self):
-        dlg = MemoryDialog(self.storage.get_memory(), self)
-        if dlg.exec_() == QDialog.Accepted:
-            self.storage.set_memory(dlg.memory_text())
+            self.view_stack.setCurrentIndex(0)
 
     # --------------------------------------------------------------------------
-    # RENDERIZAÇÃO E ENVIO DE MENSAGENS
+    # RENDERIZAÇÃO E CHAT EM STREAMING
     # --------------------------------------------------------------------------
-    def _render_welcome_screen(self):
-        model_name = self.model_combo.currentText() or "nenhum modelo carregado"
-        self.base_html = f"""
-        <div style="text-align:center; padding-top:110px; color:#94a3b8;">
-            <div style="font-size:28px; color:#f8fafc; font-weight:300; letter-spacing:6px;">KERIGMA IA</div>
-            <div style="font-size:13px; color:#5eead4; margin-top:8px;">
-                Modelo local pronto: <b>{html.escape(model_name)}</b>
-            </div>
-            <div style="font-size:13px; margin-top:14px;">
-                Suas conversas ficam salvas automaticamente na barra lateral esquerda.<br>
-                Funciona 100% offline usando a IA já instalada no seu PC.
-            </div>
-        </div>
-        """
-        self.chat_view.setHtml(self.base_html)
-
     def _render_full_conversation(self):
-        blocks = [render_message_bubble(m["role"], m["content"]) for m in self.current_messages]
+        if not self.current_messages:
+            self.view_stack.setCurrentIndex(0)
+            return
+        self.view_stack.setCurrentIndex(1)
+        palette = self._palette()
+        blocks = [
+            render_message_bubble(m["role"], m["content"], palette, m.get("created_at", "")[11:16])
+            for m in self.current_messages
+        ]
         self.base_html = "".join(blocks)
         self.chat_view.setHtml(self.base_html)
         self._scroll_to_bottom()
@@ -781,25 +1297,23 @@ class KerigmaIAWindow(QMainWindow):
             return
 
         self.input_box.clear()
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Cria nova conversa no banco se ainda não existir
         if self.current_conv_id is None:
-            title = text.replace("\n", " ")[:42]
-            if len(text) > 42:
+            title = text.replace("\n", " ")[:40]
+            if len(text) > 40:
                 title += "..."
             self.current_conv_id = self.storage.create_conversation(title, model)
             self._reload_sidebar(select_conv_id=self.current_conv_id)
         else:
             self.storage.update_conversation_meta(self.current_conv_id, model=model)
 
-        # Salva mensagem do usuário no banco
         self.storage.add_message(self.current_conv_id, "user", text)
-        self.current_messages.append({"role": "user", "content": text})
+        self.current_messages.append({"role": "user", "content": text, "created_at": now_str})
         self._render_full_conversation()
 
-        # Monta payload com memória persistente + histórico completo da conversa
         api_messages = []
-        memory = self.storage.get_memory()
+        memory = self.storage.get_setting("memory", "")
         if memory:
             api_messages.append({"role": "system", "content": memory})
         for msg in self.current_messages:
@@ -828,7 +1342,9 @@ class KerigmaIAWindow(QMainWindow):
             return
         self.stream_dirty = False
         preview = self.stream_buffer if self.stream_buffer else "Pensando..."
-        self.chat_view.setHtml(self.base_html + render_message_bubble("assistant", preview))
+        self.chat_view.setHtml(
+            self.base_html + render_message_bubble("assistant", preview, self._palette())
+        )
         self._scroll_to_bottom()
 
     def _finish_ui_state(self):
@@ -843,9 +1359,10 @@ class KerigmaIAWindow(QMainWindow):
     def _on_finished(self, full_reply: str):
         self._finish_ui_state()
         reply_clean = full_reply.strip() or "(Resposta interrompida)"
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if self.current_conv_id is not None:
             self.storage.add_message(self.current_conv_id, "assistant", reply_clean)
-        self.current_messages.append({"role": "assistant", "content": reply_clean})
+        self.current_messages.append({"role": "assistant", "content": reply_clean, "created_at": now_str})
         self._render_full_conversation()
         self._reload_sidebar(select_conv_id=self.current_conv_id)
 
@@ -858,6 +1375,8 @@ class KerigmaIAWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Kerigma IA")
+    app.setApplicationDisplayName("Kerigma IA")
+    app.setWindowIcon(QIcon(load_kerigma_pixmap(128)))
     window = KerigmaIAWindow()
     window.show()
     sys.exit(app.exec_())
