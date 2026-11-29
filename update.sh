@@ -120,7 +120,7 @@ if ! command -v spotify >/dev/null 2>&1 && [ ! -f /var/lib/flatpak/exports/share
     fi
 fi
 
-echo ">>> [3/8] Configurando Kerigma IA (App Gráfico + Ollama Local) e Wikipédia Offline..."
+echo ">>> [3/8] Configurando Kerigma IA v2.0 (App Gráfico + Menu Global) e Wikipédia Offline..."
 if ! command -v ollama >/dev/null 2>&1; then
     curl -fsSL https://ollama.com/install.sh | sh || true
 fi
@@ -128,6 +128,7 @@ chmod 755 /usr/local/bin/ollama /usr/bin/ollama 2>/dev/null || true
 chmod -R a+rX /usr/local/lib/ollama 2>/dev/null || true
 systemctl enable --now ollama 2>/dev/null || true
 
+# Baixa e valida o app gráfico do seu repositório (sem baixar modelos de novo)
 IA_APP_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/apps/kerigma-ia/kerigma-ia.py"
 curl -fsSL "$IA_APP_URL" -o /usr/local/bin/kerigma-ia-gui
 python3 -m py_compile /usr/local/bin/kerigma-ia-gui
@@ -139,18 +140,46 @@ exec python3 /usr/local/bin/kerigma-ia-gui "$@"
 EOF
 chmod +x /usr/local/bin/kerigma-ia
 
+# Gera o ícone oficial Kerigma IA (squircle macOS Sequoia com logo Kerigma OS)
+mkdir -p /usr/share/icons
+cat > /usr/share/icons/kerigma-ia-icon.svg << 'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="kbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#115e59"/>
+      <stop offset="52%" stop-color="#0b2733"/>
+      <stop offset="100%" stop-color="#061018"/>
+    </linearGradient>
+    <radialGradient id="kglow" cx="30%" cy="22%" r="70%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#061018" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#kbg)" stroke="#5eead4" stroke-opacity="0.45" stroke-width="5"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#kglow)"/>
+  <circle cx="128" cy="128" r="76" fill="none" stroke="#ffffff" stroke-opacity="0.90" stroke-width="11"/>
+  <path d="M100 84v88M100 130l58-46M119 116l42 56" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
+EOF
+rsvg-convert -w 256 -h 256 /usr/share/icons/kerigma-ia-icon.svg -o /usr/share/icons/kerigma-ia-icon.png
+chmod 644 /usr/share/icons/kerigma-ia-icon.svg /usr/share/icons/kerigma-ia-icon.png
+
+# Garante o Menu Global ativo para apps Qt na barra superior
+run_as_user kwriteconfig5 --file kded5rc --group Module-appmenu --key autoload true || true
+
 cat > /usr/share/applications/kerigma-ia.desktop << 'EOF'
 [Desktop Entry]
 Type=Application
 Name=Kerigma IA
 Comment=Assistente de Inteligência Artificial local com histórico salvo
 Exec=/usr/local/bin/kerigma-ia-gui
-Icon=applications-science
+Icon=/usr/share/icons/kerigma-ia-icon.png
 Terminal=false
 Categories=Utility;Development;
 EOF
 chmod 644 /usr/share/applications/kerigma-ia.desktop
 
+# Wikipédia Offline (Kiwix)
 mkdir -p /opt/kerigma/wikipedia "$TARGET_HOME/Wikipedia"
 chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/Wikipedia"
 
